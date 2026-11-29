@@ -30,7 +30,7 @@ from app.schemas.tool import (
 from app.services.rag_tools import get_user_rag_tool_map, get_user_rag_tools
 from app.services.tool_executors.code_executor import CodeToolExecutor
 from app.services.tool_executors.database_executor import DatabaseToolExecutor
-from app.services.tool_executors.http_executor import HttpToolExecutor
+from app.services.tool_executors.http_executor import HttpToolExecutor, is_read_only_http_method
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +140,12 @@ def _make_calculator_tool() -> BaseTool:
         except Exception as exc:
             return f"Error evaluating expression '{expression}': {exc}"
 
+    calculator.metadata = {
+        "tool_type": ToolType.BUILT_IN.value,
+        "read_only": True,
+        "is_idempotent": True,
+        "retry_safe": True,
+    }
     return calculator
 
 
@@ -159,17 +165,27 @@ class ToolRegistry:
         if tool_orm.output_schema is not None:
             validate_schema(tool_orm.output_schema)
 
-        # 1. Instantiate the appropriate executor
+        # 1. Instantiate the appropriate executor and capture retry-safety metadata
         executor: Any
+        read_only = False
+        is_idempotent = False
+        handles_own_retries = False
         if tool_type == ToolType.API:
             http_cfg = HttpToolConfig.model_validate(tool_config)
             executor = HttpToolExecutor(http_cfg)
+            read_only = is_read_only_http_method(http_cfg.method)
+            is_idempotent = bool(http_cfg.is_idempotent)
+            handles_own_retries = (read_only or is_idempotent) and http_cfg.retry_count > 0
         elif tool_type == ToolType.CODE:
             code_cfg = CodeToolConfig.model_validate(tool_config)
             executor = CodeToolExecutor(code_cfg)
+            read_only = True
+            is_idempotent = True
         elif tool_type == ToolType.DATABASE:
             db_cfg = DatabaseToolConfig.model_validate(tool_config)
             executor = DatabaseToolExecutor(db_cfg)
+            read_only = True
+            is_idempotent = True
         elif tool_type == ToolType.BUILT_IN:
             if tool_orm.name == "calculator":
                 return _make_calculator_tool()
@@ -195,6 +211,13 @@ class ToolRegistry:
             description=tool_orm.description,
             args_schema=args_schema,
         )
+        compiled.metadata = {
+            "tool_type": tool_type.value,
+            "read_only": read_only,
+            "is_idempotent": is_idempotent,
+            "retry_safe": read_only or is_idempotent,
+            "handles_own_retries": handles_own_retries,
+        }
 
         if cache:
             _COMPILED_TOOL_CACHE[cache_key] = compiled

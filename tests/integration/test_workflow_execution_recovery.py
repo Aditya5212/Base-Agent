@@ -394,3 +394,170 @@ async def test_integration_queue_dispatch_recovery_after_failure():
             assert updated_dispatch.attempt_count == 2
             assert updated_dispatch.updated_at is not None
             assert mock_task.called
+
+
+@pytest.mark.asyncio
+async def test_integration_five_broker_failures_fail_pending_run_and_preserve_cancel_or_claim():
+    """Proves 5 dispatch failures fail a still-PENDING run with an event, while preserving CANCELLED or claimed runs."""
+    user_id = f"user_{uuid.uuid4().hex[:8]}"
+
+    async with AsyncSessionLocal() as db:
+        await get_or_create_user(db, user_id=user_id)
+        wf = Workflow(
+            user_id=user_id,
+            name="Exhaustion fixture",
+            nodes=[{"id": "s", "type": "start"}, {"id": "e", "type": "end"}],
+            edges=[{"source": "s", "target": "e"}],
+        )
+        db.add(wf)
+        await db.commit()
+
+        await setup_checkpointer()
+        try:
+            run_exhaust, _ = await svc.create_workflow_run(db, wf.id, user_id, WorkflowRunRequest())
+            run_cancelled, _ = await svc.create_workflow_run(db, wf.id, user_id, WorkflowRunRequest())
+            run_claimed, _ = await svc.create_workflow_run(db, wf.id, user_id, WorkflowRunRequest())
+        finally:
+            await close_checkpointer_pool()
+
+    with patch("app.tasks.workflow_tasks.execute_workflow_task.kiq", AsyncMock(side_effect=RuntimeError("broker down"))):
+        async with AsyncSessionLocal() as s:
+            assert await svc.dispatch_workflow_run(s, run_exhaust.id) is False
+            assert await svc.dispatch_workflow_run(s, run_cancelled.id) is False
+            assert await svc.dispatch_workflow_run(s, run_claimed.id) is False
+
+        # Cancel run_cancelled and claim run_claimed concurrently before exhaustion
+        async with AsyncSessionLocal() as s:
+            await svc.cancel_workflow_run(s, run_cancelled.id, user_id)
+            assert await svc.claim_workflow_run(s, run_claimed.id, worker_id="winner-worker")
+
+        # Complete remaining 4 retry failures
+        for _ in range(4):
+            async with AsyncSessionLocal() as s:
+                await s.execute(
+                    text("UPDATE workflow_dispatches SET next_retry_at = now() - interval '5 seconds' WHERE run_id IN (:r1, :r2, :r3)"),
+                    {"r1": run_exhaust.id, "r2": run_cancelled.id, "r3": run_claimed.id},
+                )
+                await s.commit()
+            async with AsyncSessionLocal() as s:
+                await svc.retry_pending_dispatches(s, max_retries=5)
+
+    async with AsyncSessionLocal() as verify_sess:
+        exhausted_run = await verify_sess.get(WorkflowRun, run_exhaust.id)
+        cancelled_run = await verify_sess.get(WorkflowRun, run_cancelled.id)
+        claimed_run = await verify_sess.get(WorkflowRun, run_claimed.id)
+        assert exhausted_run.status == "FAILED"
+        assert "5 attempts" in (exhausted_run.error_message or "")
+        assert cancelled_run.status == "CANCELLED"
+        assert claimed_run.status == "RUNNING"
+        events, total, _ = await svc.get_workflow_run_events(verify_sess, run_exhaust.id, user_id)
+        assert any(ev.event_type == "dispatch_exhausted" for ev in events)
+
+
+@pytest.mark.asyncio
+async def test_integration_setup_failure_leaves_run_recoverable():
+    """Proves a dispatch-read failure does not leave a heartbeat renewing the lease."""
+    user_id = f"user_{uuid.uuid4().hex[:8]}"
+    await close_checkpointer_pool()
+    await setup_checkpointer()
+    try:
+        async with AsyncSessionLocal() as db:
+            await get_or_create_user(db, user_id=user_id)
+            wf = Workflow(
+                user_id=user_id,
+                name="Setup fail fixture",
+                nodes=[{"id": "s", "type": "start"}, {"id": "e", "type": "end"}],
+                edges=[{"source": "s", "target": "e"}],
+            )
+            db.add(wf)
+            await db.commit()
+            run_finalized, _ = await svc.create_workflow_run(db, wf.id, user_id, WorkflowRunRequest())
+            assert await svc.claim_workflow_run(db, run_finalized.id, worker_id="w-setup-fail", lease_seconds=10)
+
+            run_unfinalized, _ = await svc.create_workflow_run(db, wf.id, user_id, WorkflowRunRequest())
+            assert await svc.claim_workflow_run(db, run_unfinalized.id, worker_id="w-setup-fail-2", lease_seconds=1)
+
+        # 1. Transient dispatch-read failure while lease is still valid: worker catches and finalizes as FAILED.
+        async with AsyncSessionLocal() as exec_db:
+            orig_execute = exec_db.execute
+
+            async def fail_dispatch_select(stmt, *args, **kwargs):
+                if "workflow_dispatches" in str(stmt):
+                    raise RuntimeError("injected dispatch read failure")
+                return await orig_execute(stmt, *args, **kwargs)
+
+            exec_db.execute = fail_dispatch_select
+            with patch.object(svc, "_run_heartbeat_loop", AsyncMock()) as hb_mock:
+                finalized = await svc.execute_claimed_run(exec_db, run_finalized.id, worker_id="w-setup-fail")
+                hb_mock.assert_not_called()
+            assert finalized.status == "FAILED"
+            assert finalized.lease_expires_at is None
+            assert "injected dispatch read failure" in (finalized.error_message or "")
+
+        # 2. Persistent setup/session failure preventing finalization: heartbeat never starts, so sweeper recovers run.
+        async with AsyncSessionLocal() as exec_db2:
+            exec_db2.execute = AsyncMock(side_effect=RuntimeError("persistent db failure"))
+            with patch.object(svc, "_run_heartbeat_loop", AsyncMock()) as hb_mock2:
+                with pytest.raises(RuntimeError, match="persistent db failure"):
+                    await svc.execute_claimed_run(exec_db2, run_unfinalized.id, worker_id="w-setup-fail-2")
+                hb_mock2.assert_not_called()
+
+        await asyncio.sleep(1.2)
+        async with AsyncSessionLocal() as recon_db:
+            recovered = await svc.reconcile_stale_workflow_runs(recon_db, threshold_seconds=0)
+            assert run_unfinalized.id in recovered
+    finally:
+        await close_checkpointer_pool()
+
+
+@pytest.mark.asyncio
+async def test_integration_caller_thread_migration_backfill():
+    """Proves upgrading workflow_caller_thread backfills has_caller_thread accurately per run."""
+    import pathlib
+    from alembic import command as alembic_command
+    from alembic.config import Config as AlembicConfig
+    from app.core.config import settings
+    from app.core.database import engine
+
+    project_root = pathlib.Path(__file__).resolve().parents[2]
+    alembic_cfg = AlembicConfig(str(project_root / "alembic.ini"))
+    alembic_cfg.attributes["configure_logger"] = False
+    alembic_cfg.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+
+    user_id = f"user_{uuid.uuid4().hex[:8]}"
+    caller_run_id = uuid.uuid4()
+    generated_run_id = uuid.uuid4()
+
+    async with AsyncSessionLocal() as db:
+        await get_or_create_user(db, user_id=user_id)
+        wf = Workflow(user_id=user_id, name="Migration backfill fixture", nodes=[], edges=[])
+        db.add(wf)
+        await db.commit()
+        wf_id = wf.id
+
+    await engine.dispose()
+    await asyncio.to_thread(alembic_command.downgrade, alembic_cfg, "workflow_continuations")
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                text(
+                    "INSERT INTO workflow_runs "
+                    "(id, workflow_id, user_id, thread_id, status, generation, next_event_sequence, "
+                    "consumed_seconds, input_data, execution_log, created_at, updated_at) "
+                    "VALUES (:id, :wf_id, :uid, :tid, 'PAUSED', 1, 1, 0.0, '{}'::jsonb, '[]'::jsonb, now(), now())"
+                ),
+                [
+                    {"id": caller_run_id, "wf_id": wf_id, "uid": user_id, "tid": "wf_run_customer"},
+                    {"id": generated_run_id, "wf_id": wf_id, "uid": user_id, "tid": f"wf_run_{generated_run_id}"},
+                ],
+            )
+            await db.commit()
+    finally:
+        await engine.dispose()
+        await asyncio.to_thread(alembic_command.upgrade, alembic_cfg, "head")
+
+    async with AsyncSessionLocal() as verify_sess:
+        caller_run = await verify_sess.get(WorkflowRun, caller_run_id)
+        generated_run = await verify_sess.get(WorkflowRun, generated_run_id)
+        assert caller_run is not None and caller_run.has_caller_thread is True
+        assert generated_run is not None and generated_run.has_caller_thread is False

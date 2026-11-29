@@ -6,11 +6,13 @@ retries on transient failures, and JSONPath / response traversal.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 from typing import Any
 import urllib.parse
+import uuid
 
 import httpx
 from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential
@@ -23,6 +25,15 @@ logger = logging.getLogger(__name__)
 
 class HttpToolExecutionError(Exception):
     """Raised when HTTP tool execution fails."""
+
+
+class AmbiguousHttpToolOutcomeError(HttpToolExecutionError):
+    """Raised when a mutating HTTP request may have executed remotely before failing or timing out."""
+
+
+def is_read_only_http_method(method: str) -> bool:
+    """Returns True for safe, read-only HTTP verbs."""
+    return method.strip().upper() in ("GET", "HEAD", "OPTIONS")
 
 
 def _interpolate_string(template: str, args: dict[str, Any], url_encode: bool = False) -> str:
@@ -106,14 +117,37 @@ class HttpToolExecutor:
         for k, v in self.config.headers_template.items():
             headers[k] = _interpolate_string(v, args)
 
+        method = self.config.method.upper()
+        is_read_only = is_read_only_http_method(method)
+
+        matching_idemp_keys = [k for k in headers if k.strip().lower() == "x-idempotency-key"]
+        if len(matching_idemp_keys) > 1:
+            raise HttpToolExecutionError(
+                f"Duplicate case-insensitive X-Idempotency-Key headers configured: {matching_idemp_keys}"
+            )
+        existing_header_key = matching_idemp_keys[0] if matching_idemp_keys else None
+        existing_header_val = (
+            str(headers[existing_header_key]).strip()
+            if existing_header_key is not None and headers[existing_header_key] is not None
+            else ""
+        )
+
         idempotency_key = (
             (metadata or {}).get("idempotency_key")
             or (metadata or {}).get("tool_idempotency_key")
             or args.pop("__idempotency_key__", None)
             or args.get("idempotency_key")
         )
-        if idempotency_key and "X-Idempotency-Key" not in headers:
-            headers["X-Idempotency-Key"] = str(idempotency_key)
+        if not existing_header_val:
+            if not idempotency_key and not is_read_only and self.config.is_idempotent:
+                idempotency_key = f"tool_inv_{uuid.uuid4()}"
+            if idempotency_key:
+                if existing_header_key is not None:
+                    del headers[existing_header_key]
+                headers["X-Idempotency-Key"] = str(idempotency_key)
+                existing_header_val = str(idempotency_key)
+
+        effective_idempotency_key = existing_header_val
 
         # Decrypt auth token if configured
         auth_token = self.config.auth_token
@@ -132,7 +166,6 @@ class HttpToolExecutor:
                 headers["Authorization"] = f"Basic {encoded}"
 
         # 3. Build Body & Query Params
-        method = self.config.method.upper()
         json_body = None
         params: dict[str, Any] = {}
 
@@ -149,8 +182,9 @@ class HttpToolExecutor:
                 # If no body template, pass all non-URL arguments as JSON payload
                 json_body = {k: v for k, v in args.items() if f"{{{k}}}" not in self.config.url_template}
 
-        # 4. Execute with retries
-        retry_count = max(0, min(self.config.retry_count, 5))
+        # 4. Execute with retries ONLY for read-only methods or explicitly idempotent integrations with an idempotency key
+        can_retry = is_read_only or (bool(self.config.is_idempotent) and bool(effective_idempotency_key))
+        retry_count = max(0, min(self.config.retry_count, 5)) if can_retry else 0
         timeout = httpx.Timeout(self.config.timeout_seconds)
 
         async def _send_request() -> httpx.Response:
@@ -182,6 +216,25 @@ class HttpToolExecutor:
 
         except Exception as exc:
             logger.error("HTTP Tool execution failed for '%s %s': %s", method, url, exc)
+            is_ambiguous = not is_read_only and (
+                isinstance(
+                    exc,
+                    (
+                        httpx.ReadTimeout,
+                        httpx.WriteTimeout,
+                        httpx.PoolTimeout,
+                        httpx.ReadError,
+                        httpx.RemoteProtocolError,
+                        TimeoutError,
+                        asyncio.TimeoutError,
+                    ),
+                )
+                or (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500)
+            )
+            if is_ambiguous:
+                raise AmbiguousHttpToolOutcomeError(
+                    f"Ambiguous HTTP {method} outcome (reconciliation required): {exc}"
+                ) from exc
             raise HttpToolExecutionError(f"HTTP request failed: {exc}") from exc
 
         # 5. Process and extract response

@@ -8,15 +8,41 @@ from typing import Any
 import uuid
 
 from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential
+import httpx
 from langgraph.types import interrupt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.schemas.workflow import ToolCallNodeConfig
 from app.services.rag_tools import get_user_rag_tool_map
-from app.services.workflow.state import WorkflowState, render_template_value
-from app.services.workflow.tracing import _CURRENT_DB_SESSION, redact_value
+from app.services.tool_executors.http_executor import AmbiguousHttpToolOutcomeError
+from app.services.workflow.state import WorkflowState, render_template_value, resolve_effective_thread_id
+from app.services.workflow.tracing import _CURRENT_DB_SESSION, redact_error_message, redact_value
 
 logger = logging.getLogger(__name__)
+
+
+def _is_ambiguous_tool_exception(exc: BaseException) -> bool:
+    """Returns True if an exception chain indicates an ambiguous external outcome (e.g. post-write timeout)."""
+    visited: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        if isinstance(
+            cur,
+            (
+                AmbiguousHttpToolOutcomeError,
+                TimeoutError,
+                asyncio.TimeoutError,
+                httpx.ReadTimeout,
+                httpx.WriteTimeout,
+                httpx.PoolTimeout,
+                httpx.ReadError,
+                httpx.RemoteProtocolError,
+            ),
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _execute_builtin_tool(tool_name: str, args: dict[str, Any], user_id: str) -> Any:
@@ -189,14 +215,21 @@ def build_tool_call_node(node_id: str, config_dict: dict[str, Any]):
             "invocation_id": str(inv_id_uuid) if inv_id_uuid else None,
         }
 
-        async def _execute():
-            # Check built-in tools
-            builtin_res = _execute_builtin_tool(config.tool_name, resolved_args, user_id)
-            if builtin_res is not None:
-                return builtin_res
+        effective_thread_id = resolve_effective_thread_id(
+            state.get("thread_id"),
+            has_caller_thread=state.get("has_caller_thread"),
+            run_id=state.get("run_id"),
+        )
 
-            # Check modular RAG research tools (hybrid, graph, multi_query)
-            rag_tools = get_user_rag_tool_map(user_id=user_id)
+        async def _resolve_runner() -> tuple[Any, bool]:
+            # Check built-in tools (purely read-only)
+            if config.tool_name in ("calculator", "datetime"):
+                async def _run_builtin() -> Any:
+                    return _execute_builtin_tool(config.tool_name, resolved_args, user_id)
+                return _run_builtin, True
+
+            # Check modular RAG research tools (read-only)
+            rag_tools = get_user_rag_tool_map(user_id=user_id, thread_id=effective_thread_id)
             tool_key = config.tool_name.lower().strip()
             if tool_key in rag_tools:
                 tool_instance = rag_tools[tool_key]
@@ -207,7 +240,10 @@ def build_tool_call_node(node_id: str, config_dict: dict[str, Any]):
                 if "query" in call_args and "queries" not in call_args and tool_key in ("multi_query_search", "multi_query", "multiquery", "parallel_search"):
                     raw_q = call_args.pop("query")
                     call_args["queries"] = [raw_q] if isinstance(raw_q, str) else list(raw_q)
-                return await tool_instance.ainvoke(call_args)
+
+                async def _run_rag() -> Any:
+                    return await tool_instance.ainvoke(call_args)
+                return _run_rag, True
 
             # Check dynamic custom tool registry (Phase 3.1)
             from app.core.database import AsyncSessionLocal
@@ -218,18 +254,27 @@ def build_tool_call_node(node_id: str, config_dict: dict[str, Any]):
                     user_id=user_id,
                     tool_names=[config.tool_name],
                     db=session,
+                    thread_id=effective_thread_id,
                 )
-                if custom_tools:
+            if custom_tools:
+                custom_tool = custom_tools[0]
+                tool_meta = getattr(custom_tool, "metadata", None) or {}
+                retry_safe = bool(tool_meta.get("retry_safe", False)) and not bool(tool_meta.get("handles_own_retries", False))
+
+                async def _run_custom() -> Any:
                     token = set_tool_execution_metadata(execution_metadata)
                     try:
-                        return await custom_tools[0].ainvoke(resolved_args)
+                        return await custom_tool.ainvoke(resolved_args)
                     finally:
                         reset_tool_execution_metadata(token)
+
+                return _run_custom, retry_safe
 
             raise ValueError(f"Unknown or inaccessible tool '{config.tool_name}'")
 
         async def _execute_with_retries() -> Any:
-            if config.retry_count > 0:
+            runner, retry_safe = await _resolve_runner()
+            if retry_safe and config.retry_count > 0:
                 retryer = AsyncRetrying(
                     stop=stop_after_attempt(config.retry_count + 1),
                     wait=wait_exponential(multiplier=1.0, min=1.0, max=5.0),
@@ -238,12 +283,12 @@ def build_tool_call_node(node_id: str, config_dict: dict[str, Any]):
                 )
                 async for attempt in retryer:
                     with attempt:
-                        return await _execute()
+                        return await runner()
             else:
-                return await _execute()
+                return await runner()
             raise RuntimeError("Tool retry loop completed without a result")
 
-        # 2. Execute with ToolRetryMiddleware and ToolErrorMiddleware
+        # 2. Execute with retry-safety guard and ambiguous outcome tracking
         try:
             exec_result = await _execute_with_retries()
             variables[config.output_variable] = exec_result
@@ -271,6 +316,8 @@ def build_tool_call_node(node_id: str, config_dict: dict[str, Any]):
 
         except Exception as exc:
             logger.error("Tool execution node '%s' failed: %s", node_id, exc, exc_info=True)
+            is_ambiguous = _is_ambiguous_tool_exception(exc)
+            fail_status = "uncertain" if is_ambiguous else "failed"
 
             if run_id and tool_idempotency_key and use_db_invocations:
                 try:
@@ -278,28 +325,38 @@ def build_tool_call_node(node_id: str, config_dict: dict[str, Any]):
                     from app.models.workflow import WorkflowToolInvocation
                     from sqlalchemy import update
 
-                    is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
-                    fail_status = "uncertain" if is_timeout else "failed"
                     async with AsyncSessionLocal() as inv_sess:
                         await inv_sess.execute(
                             update(WorkflowToolInvocation)
                             .where(WorkflowToolInvocation.idempotency_key == tool_idempotency_key)
                             .values(
                                 status=fail_status,
-                                error_message=str(exc),
+                                error_message=redact_error_message(str(exc)),
                                 updated_at=datetime.now(timezone.utc),
                             )
                         )
                         await inv_sess.commit()
-                except Exception:
-                    pass
+                except Exception as inv_update_exc:
+                    logger.warning(
+                        "Failed to update tool invocation '%s' status to '%s': %s",
+                        tool_idempotency_key,
+                        fail_status,
+                        inv_update_exc,
+                    )
 
             if config.catch_errors:
-                variables[config.output_variable] = {
+                error_payload: dict[str, Any] = {
                     "error": True,
-                    "message": str(exc),
+                    "message": redact_error_message(str(exc)) or str(exc),
                     "tool": config.tool_name,
                 }
+                if is_ambiguous:
+                    error_payload.update({
+                        "uncertain": True,
+                        "outcome_status": "uncertain",
+                        "reconciliation_required": True,
+                    })
+                variables[config.output_variable] = error_payload
             else:
                 raise exc
 

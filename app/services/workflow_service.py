@@ -34,6 +34,7 @@ from app.services.workflow.tracing import (
     WorkflowCancelledError,
     WorkflowTimeoutError,
     record_run_event,
+    redact_error_message,
     reset_execution_session,
     set_execution_session,
 )
@@ -362,12 +363,14 @@ async def create_workflow_run(
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Workflow checkpointing is unavailable") from exc
 
-    if payload.thread_id and hasattr(session, "get"):
+    caller_thread = payload.thread_id.strip() if isinstance(payload.thread_id, str) and payload.thread_id.strip() else None
+    if caller_thread and hasattr(session, "get"):
         from app.services.thread_service import verify_thread_ownership
-        await verify_thread_ownership(session, payload.thread_id, user_id=user_id, allow_missing=True)
+        await verify_thread_ownership(session, caller_thread, user_id=user_id, allow_missing=True)
 
     run_id = uuid.uuid4()
-    thread_id = payload.thread_id or f"wf_run_{run_id}"
+    has_caller_thread = caller_thread is not None
+    thread_id = caller_thread or f"wf_run_{run_id}"
     owner_key = hashlib.sha256(f"{user_id}:{workflow_id}".encode()).hexdigest()
     checkpoint_id = f"workflow:{owner_key}:{run_id}"
 
@@ -378,6 +381,7 @@ async def create_workflow_run(
         workflow_id=workflow_id,
         user_id=user_id,
         thread_id=thread_id,
+        has_caller_thread=has_caller_thread,
         checkpoint_id=checkpoint_id,
         definition_snapshot=definition,
         execution_log=[],
@@ -405,9 +409,91 @@ async def create_workflow_run(
     return run, dispatch
 
 
+async def _mark_run_dispatch_exhausted(
+    session: AsyncSession,
+    run_id: uuid.UUID,
+    attempt_count: int,
+    last_error: str | None,
+    now: datetime,
+) -> bool:
+    """Atomically transitions a still-PENDING run to FAILED when dispatch retries are exhausted."""
+    sanitized_err = redact_error_message(last_error) if last_error else "Worker queue dispatch failed"
+    fail_reason = f"Workflow dispatch failed after {attempt_count} attempts: {sanitized_err}"
+    from app.services.workflow.tracing import record_run_event
+
+    if isinstance(session, AsyncSession):
+        updated = await session.execute(
+            update(WorkflowRun)
+            .where(WorkflowRun.id == run_id, WorkflowRun.status == "PENDING")
+            .values(
+                status="FAILED",
+                control_request=None,
+                completed_at=now,
+                error_message=fail_reason,
+                lease_expires_at=None,
+            )
+            .returning(WorkflowRun.id)
+        )
+        if updated.scalar_one_or_none() is None:
+            return False
+    elif hasattr(session, "get"):
+        run = await session.get(WorkflowRun, run_id)
+        if not isinstance(run, WorkflowRun) or run.status != "PENDING":
+            return False
+        run.status = "FAILED"
+        run.control_request = None
+        run.completed_at = now
+        run.error_message = fail_reason
+        run.lease_expires_at = None
+    else:
+        return False
+
+    await record_run_event(
+        event_session=session,
+        run_id=run_id,
+        invocation_id=uuid.uuid4(),
+        node_id="system",
+        node_type="system",
+        event_type="dispatch_exhausted",
+        status="failed",
+        error_code="DispatchExhausted",
+        error_message=fail_reason,
+    )
+    logger.error("Workflow run '%s' failed after %d dispatch attempts: %s", run_id, attempt_count, sanitized_err)
+    return True
+
+
+async def _handle_dispatch_failure(
+    session: AsyncSession,
+    dispatch: WorkflowDispatch,
+    exc: Exception,
+    now: datetime,
+    max_retries: int = 5,
+) -> None:
+    """Records a dispatch enqueue error and fails the run cleanly once retries are exhausted."""
+    sanitized_error = redact_error_message(str(exc)) or str(exc)
+    dispatch.attempt_count += 1
+    dispatch.last_error = sanitized_error
+    if dispatch.attempt_count >= max_retries:
+        dispatch.state = "EXHAUSTED"
+        await _mark_run_dispatch_exhausted(
+            session=session,
+            run_id=dispatch.run_id,
+            attempt_count=dispatch.attempt_count,
+            last_error=sanitized_error,
+            now=now,
+        )
+        return
+
+    dispatch.state = "FAILED"
+    backoff = min(300, 5 * (2 ** min(dispatch.attempt_count, 6)))
+    dispatch.next_retry_at = now + timedelta(seconds=backoff)
+
+
 async def dispatch_workflow_run(
     session: AsyncSession,
     run_id: uuid.UUID,
+    max_retries: int = 5,
 ) -> bool:
     """Submits a workflow run to the background worker queue via transactional outbox."""
     from app.tasks.workflow_tasks import execute_workflow_task
@@ -436,11 +522,7 @@ async def dispatch_workflow_run(
         return True
     except Exception as exc:
         logger.warning("Failed to dispatch workflow run %s to Taskiq: %s", run_id, exc)
-        dispatch.state = "FAILED"
-        dispatch.attempt_count += 1
-        dispatch.last_error = str(exc)
-        backoff = min(300, 5 * (2 ** min(dispatch.attempt_count, 6)))
-        dispatch.next_retry_at = now + timedelta(seconds=backoff)
+        await _handle_dispatch_failure(session, dispatch, exc, now, max_retries=max_retries)
         await session.commit()
         return False
 
@@ -450,7 +532,7 @@ async def retry_pending_dispatches(
     limit: int = 50,
     max_retries: int = 5,
 ) -> list[uuid.UUID]:
-    """Retries unsent dispatch records whose next_retry_at has arrived."""
+    """Retries unsent dispatch records whose next_retry_at has arrived and fails exhausted runs."""
     now = datetime.now(timezone.utc)
     stmt = (
         select(WorkflowDispatch)
@@ -466,9 +548,15 @@ async def retry_pending_dispatches(
     res = await session.execute(stmt)
     dispatches = list(res.scalars().all())
     retried_ids: list[uuid.UUID] = []
+    dirty = bool(dispatches)
     from app.tasks.workflow_tasks import execute_workflow_task
 
     for d in dispatches:
+        if isinstance(session, AsyncSession):
+            run_status = await session.scalar(select(WorkflowRun.status).where(WorkflowRun.id == d.run_id))
+            if run_status is not None and run_status != "PENDING":
+                d.state = "CANCELLED" if run_status == "CANCELLED" else "DISPATCHED"
+                continue
         try:
             await execute_workflow_task.kiq(run_id=str(d.run_id))
             d.state = "DISPATCHED"
@@ -476,13 +564,33 @@ async def retry_pending_dispatches(
             d.last_error = None
             retried_ids.append(d.run_id)
         except Exception as exc:
-            d.state = "FAILED"
-            d.attempt_count += 1
-            d.last_error = str(exc)
-            backoff = min(300, 5 * (2 ** min(d.attempt_count, 6)))
-            d.next_retry_at = now + timedelta(seconds=backoff)
+            await _handle_dispatch_failure(session, d, exc, now, max_retries=max_retries)
 
-    if dispatches:
+    if isinstance(session, AsyncSession):
+        stranded_stmt = (
+            select(WorkflowDispatch)
+            .join(WorkflowRun, WorkflowRun.id == WorkflowDispatch.run_id)
+            .where(
+                WorkflowDispatch.state.in_(["PENDING", "FAILED"]),
+                WorkflowDispatch.attempt_count >= max_retries,
+                WorkflowRun.status == "PENDING",
+            )
+            .limit(limit)
+            .with_for_update(of=WorkflowDispatch, skip_locked=True)
+        )
+        stranded_res = await session.execute(stranded_stmt)
+        for sd in stranded_res.scalars().all():
+            dirty = True
+            sd.state = "EXHAUSTED"
+            await _mark_run_dispatch_exhausted(
+                session=session,
+                run_id=sd.run_id,
+                attempt_count=sd.attempt_count,
+                last_error=sd.last_error,
+                now=now,
+            )
+
+    if dirty:
         await session.commit()
     return retried_ids
 
@@ -568,12 +676,15 @@ async def execute_claimed_run(
     )
 
     now = datetime.now(timezone.utc)
+    raw_has_caller_thread = getattr(run, "has_caller_thread", None)
+    has_caller_thread = raw_has_caller_thread if isinstance(raw_has_caller_thread, bool) else None
     initial_state = {
         "messages": [],
         "variables": dict(run.input_data or {}),
         "user_id": run.user_id,
         "workflow_id": str(run.workflow_id),
         "thread_id": run.thread_id,
+        "has_caller_thread": has_caller_thread,
         "run_id": str(run_id),
         "worker_id": worker_id,
         "generation": generation,
@@ -593,36 +704,40 @@ async def execute_claimed_run(
     stop_heartbeat = asyncio.Event()
     fenced_event = asyncio.Event()
     heartbeat_task = None
-    if hasattr(session, "execute"):
-        heartbeat_task = asyncio.create_task(
-            _run_heartbeat_loop(
-                run_id=run_id,
-                worker_id=worker_id,
-                generation=generation,
-                stop_event=stop_heartbeat,
-                fenced_event=fenced_event,
-                interval_seconds=10.0,
-                lease_seconds=30,
-            )
-        )
-
-    if isinstance(session, AsyncSession):
-        dispatch_result = await session.execute(
-            select(WorkflowDispatch.resume_payload).where(WorkflowDispatch.run_id == run_id)
-            .order_by(WorkflowDispatch.created_at.desc()).limit(1)
-        )
-        resume_payload = dispatch_result.scalar_one_or_none()
-        # Release the read transaction while the graph performs external work.
-        session.expunge(run)
-        await session.rollback()
-
-    session_token = set_execution_session(session)
+    session_token = None
     try:
+        if isinstance(session, AsyncSession):
+            dispatch_result = await session.execute(
+                select(WorkflowDispatch.resume_payload).where(WorkflowDispatch.run_id == run_id)
+                .order_by(WorkflowDispatch.created_at.desc()).limit(1)
+            )
+            fetched_resume_payload = dispatch_result.scalar_one_or_none()
+            if resume_payload is None:
+                resume_payload = fetched_resume_payload
+            # Release the read transaction while the graph performs external work.
+            if run in session:
+                session.expunge(run)
+            await session.rollback()
+
+        session_token = set_execution_session(session)
+        if hasattr(session, "execute"):
+            heartbeat_task = asyncio.create_task(
+                _run_heartbeat_loop(
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    generation=generation,
+                    stop_event=stop_heartbeat,
+                    fenced_event=fenced_event,
+                    interval_seconds=10.0,
+                    lease_seconds=30,
+                )
+            )
         if resume_payload is not None:
             await compiled_graph.aupdate_state(exec_config, {
                 "worker_id": worker_id, "generation": generation,
                 "control_request": None, "consumed_seconds": initial_state["consumed_seconds"],
                 "execution_started_at": initial_state["execution_started_at"],
+                "has_caller_thread": has_caller_thread,
             })
             final_state = await compiled_graph.ainvoke(
                 Command(resume=resume_payload["resume_data"]), config=exec_config,
@@ -669,7 +784,7 @@ async def execute_claimed_run(
     except Exception as exc:
         logger.error("Workflow run '%s' execution failed: %s", run_id, exc, exc_info=True)
         run.status = "FAILED"
-        run.error_message = str(exc)
+        run.error_message = redact_error_message(str(exc)) or str(exc)
         now_e = datetime.now(timezone.utc)
         run.completed_at = now_e
         if run.execution_started_at:
@@ -684,7 +799,8 @@ async def execute_claimed_run(
         if heartbeat_task:
             heartbeat_task.cancel()
             await asyncio.gather(heartbeat_task, return_exceptions=True)
-        reset_execution_session(session_token)
+        if session_token is not None:
+            reset_execution_session(session_token)
 
     if fenced_event.is_set():
         raise WorkerFencedError(f"Worker '{worker_id}' generation {generation} was fenced; status update rejected")

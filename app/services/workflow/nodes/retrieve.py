@@ -13,7 +13,7 @@ from app.services.retrieval_service import (
     resolve_retrieval_scope,
 )
 from app.services.retriever import hybrid_search
-from app.services.workflow.state import WorkflowState, render_template
+from app.services.workflow.state import WorkflowState, render_template, resolve_effective_thread_id
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +49,12 @@ def build_retrieve_node(node_id: str, config_dict: dict[str, Any]) -> Any:
 
         rendered_query = render_template(config.query_template, state).strip()
         user_id = state.get("user_id", "root")
-        raw_thread_id = state.get("thread_id")
-        effective_thread_id = raw_thread_id if raw_thread_id and not raw_thread_id.startswith("wf_run_") else None
-        if config.workspace_type == "thread" and raw_thread_id:
-            effective_thread_id = raw_thread_id
+        effective_thread_id = resolve_effective_thread_id(
+            state.get("thread_id"),
+            has_caller_thread=state.get("has_caller_thread"),
+            run_id=state.get("run_id"),
+            allow_synthetic=(config.workspace_type == "thread"),
+        )
 
         if config.scope:
             resolved_scope = resolve_retrieval_scope(config.scope, thread_id=effective_thread_id)

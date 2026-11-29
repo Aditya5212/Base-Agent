@@ -5,6 +5,7 @@ import operator
 import re
 from copy import deepcopy
 from typing import Annotated, Any, Sequence, TypedDict
+import uuid
 
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
@@ -21,6 +22,7 @@ class WorkflowState(TypedDict, total=False):
     user_id: str
     workflow_id: str
     thread_id: str
+    has_caller_thread: bool | None
     run_id: str
     event_sequence: int
     control_request: str | None
@@ -41,6 +43,42 @@ class WorkflowState(TypedDict, total=False):
 # ---------------------------------------------------------------------------
 
 _TEMPLATE_REGEX = re.compile(r"\{\{\s*([\w\.\-]+)\s*\}\}")
+
+
+def _is_synthetic_workflow_thread(thread_id: str, run_id: str | None = None) -> bool:
+    """Fallback detector for legacy runs lacking has_caller_thread."""
+    if run_id and thread_id == f"wf_run_{run_id}":
+        return True
+    if thread_id.startswith("wf_run_"):
+        suffix = thread_id[len("wf_run_"):]
+        try:
+            uuid.UUID(suffix)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def resolve_effective_thread_id(
+    thread_id: str | None,
+    *,
+    has_caller_thread: bool | None = None,
+    run_id: str | None = None,
+    allow_synthetic: bool = False,
+) -> str | None:
+    """Resolves a conversation thread ID while preserving caller-supplied names like 'wf_run_customer'."""
+    if not thread_id or not isinstance(thread_id, str):
+        return None
+    cleaned = thread_id.strip()
+    if not cleaned:
+        return None
+    if has_caller_thread is True:
+        return cleaned
+    if has_caller_thread is False:
+        return cleaned if allow_synthetic else None
+    if _is_synthetic_workflow_thread(cleaned, run_id=run_id):
+        return cleaned if allow_synthetic else None
+    return cleaned
 
 
 def resolve_path_value(path: str, state: WorkflowState) -> Any:

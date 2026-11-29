@@ -86,6 +86,25 @@ class HttpToolConfig(BaseModel):
         le=5,
         description="Maximum retry attempts on transient network errors (5xx/timeouts)",
     )
+    is_idempotent: bool = Field(
+        default=False,
+        description="Whether this HTTP endpoint explicitly supports safe idempotent retries (e.g. honors X-Idempotency-Key)",
+    )
+
+    @field_validator("headers_template")
+    @classmethod
+    def validate_unique_header_names(cls, v: dict[str, str]) -> dict[str, str]:
+        seen: dict[str, str] = {}
+        for key in v:
+            lowered = key.strip().lower()
+            if not lowered:
+                raise ValueError("HTTP header names must be non-empty.")
+            if lowered in seen:
+                raise ValueError(
+                    f"Duplicate HTTP header '{key}' conflicts case-insensitively with '{seen[lowered]}'."
+                )
+            seen[lowered] = key
+        return v
 
 
 class CodeToolConfig(BaseModel):

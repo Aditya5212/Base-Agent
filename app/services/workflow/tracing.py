@@ -168,6 +168,15 @@ async def record_run_event(
 
         # Control transitions already hold the run lock; append in that transaction.
         if event_session is not None:
+            if not isinstance(event_session, AsyncSession):
+                if hasattr(event_session, "add"):
+                    if sequence is None:
+                        next_s = getattr(event_session, "_seq_counter", 0) + 1
+                        setattr(event_session, "_seq_counter", next_s)
+                        event.sequence = next_s
+                    event_session.add(event)
+                return event
+
             from app.models.workflow import WorkflowRun
             from sqlalchemy import update
 

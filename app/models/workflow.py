@@ -78,6 +78,7 @@ class WorkflowRun(Base, TimestampMixin):
         index=True,
     )
     thread_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    has_caller_thread: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     checkpoint_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     definition_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     status: Mapped[str] = mapped_column(String(50), default="PENDING", nullable=False, index=True)

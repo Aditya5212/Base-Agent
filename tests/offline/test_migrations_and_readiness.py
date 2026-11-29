@@ -26,6 +26,9 @@ def test_all_migrations_render_offline_with_execution_and_indexing_columns():
     assert "workflow_tool_invocations" in ddl
     assert "resume_payload" in ddl
     assert "uq_tool_invocation_occurrence" in ddl
+    assert "has_caller_thread" in ddl
+    assert "UPDATE workflow_runs SET has_caller_thread =" in ddl
+    assert "'wf_run_' || id::text" in ddl
 
 
 @pytest.mark.asyncio
