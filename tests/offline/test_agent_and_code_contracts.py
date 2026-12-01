@@ -167,3 +167,30 @@ async def test_message_window_keeps_complete_tool_call_and_result():
     sent = model.ainvoke.call_args.args[0]
     assert any(isinstance(m, AIMessage) and m.tool_calls for m in sent)
     assert any(isinstance(m, ToolMessage) for m in sent)
+
+
+@pytest.mark.asyncio
+async def test_use_rag_false_omits_rag_tool_and_kb_tool_instructions():
+    from app.api.v1.endpoints.chat import _prepare_turn_agent_config
+    from app.schemas.chat import ChatRequest
+    from app.services.agent import retrieve_node
+
+    base_cfg = AgentConfig()
+    req_no_rag = ChatRequest(message="Explain null space", thread_id="t1", user_id="u1", use_rag=False)
+    resolved_no_rag = _prepare_turn_agent_config(base_cfg, req_no_rag)
+    assert [t.tool_id for t in resolved_no_rag.tools if t.enabled] == []
+
+    req_with_rag = ChatRequest(message="Explain null space", thread_id="t1", user_id="u1", use_rag=True)
+    resolved_with_rag = _prepare_turn_agent_config(base_cfg, req_with_rag)
+    assert [t.tool_id for t in resolved_with_rag.tools if t.enabled] == ["hybrid_document_search"]
+
+    with patch("app.services.agent.get_thread_assets_with_signed_urls", AsyncMock(return_value=[])), patch(
+        "app.services.agent.get_user_knowledge_base_context",
+        AsyncMock(return_value="=== Available Knowledge Base Documents ==="),
+    ) as mock_kb:
+        out_no_rag = await retrieve_node(
+            {"messages": [HumanMessage(content="Explain null space")], "user_id": "u1", "thread_id": "t1"},
+            {"configurable": {"use_rag": False, "agent_config": resolved_no_rag}},
+        )
+    mock_kb.assert_not_awaited()
+    assert out_no_rag["knowledge_base_context"] == ""

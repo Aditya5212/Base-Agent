@@ -337,4 +337,42 @@ def test_chat_endpoint_with_tools_and_tool_calls():
         assert "hybrid_document_search" in tool_ids
 
 
+def test_chat_and_stream_do_not_attach_rag_tool_when_use_rag_false():
+    """When use_rag is False and no tools are requested, hybrid_document_search is not injected."""
+    mock_messages = [HumanMessage(content="Explain null space"), AIMessage(content="A vector space...")]
+
+    with patch("app.api.v1.endpoints.chat.execute_agent", new_callable=AsyncMock) as mock_exec:
+        mock_exec.return_value = (
+            {"messages": mock_messages, "thread_id": "t-norag", "user_id": "user-1"},
+            "deepseek-flash",
+        )
+        res = client.post(
+            "/api/v1/chat",
+            json={"message": "Explain null space", "thread_id": "t-norag", "user_id": "user-1", "use_rag": False},
+        )
+        assert res.status_code == 200
+        cfg = mock_exec.call_args.kwargs["agent_config"]
+        assert [t.tool_id for t in cfg.tools if t.enabled] == []
+
+    captured_cfg = {}
+
+    async def fake_stream(**kwargs):
+        captured_cfg["cfg"] = kwargs["agent_config"]
+        yield StreamEvent.end(
+            thread_id="t-norag-stream",
+            user_id="user-1",
+            response="Streamed explanation",
+            model="deepseek-flash",
+            history_length=2,
+        )
+
+    with patch("app.api.v1.endpoints.chat.stream_agent_events", side_effect=fake_stream):
+        res = client.post(
+            "/api/v1/chat/stream",
+            json={"message": "Explain null space", "thread_id": "t-norag-stream", "user_id": "user-1", "use_rag": False},
+        )
+        assert res.status_code == 200
+        assert [t.tool_id for t in captured_cfg["cfg"].tools if t.enabled] == []
+
+
 

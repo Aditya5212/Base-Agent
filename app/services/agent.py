@@ -144,10 +144,19 @@ async def retrieve_node(state: AgentState, config: RunnableConfig) -> dict[str, 
         except Exception as exc:
             logger.warning("Could not fetch thread assets for thread %s: %s", thread_id, exc)
 
-    # 2. Fetch user knowledge base document inventory for situational awareness
-    kb_context = await get_user_knowledge_base_context(user_id, thread_id=thread_id)
-
     use_rag = configurable.get("use_rag", False)
+    has_rag_tools = any(
+        t.enabled and t.tool_id in {"hybrid_document_search", "graph_rag_search", "multi_query_search", "all_rag_tools"}
+        for t in agent_config.tools
+    )
+
+    # 2. Fetch user knowledge base document inventory only when RAG or RAG tools are enabled
+    kb_context = (
+        await get_user_knowledge_base_context(user_id, thread_id=thread_id)
+        if (use_rag or has_rag_tools)
+        else ""
+    )
+
     if not use_rag:
         return {
             "rag_context": None,

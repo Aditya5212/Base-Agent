@@ -64,6 +64,25 @@ def _map_message_to_schema(msg: BaseMessage) -> ChatMessage:
     )
 
 
+def _prepare_turn_agent_config(agent_config: Any, chat_request: ChatRequest) -> Any:
+    """Clones *agent_config* and applies per-turn tool selections without silently
+    attaching RAG tools when `use_rag` is disabled.
+    """
+    resolved = agent_config.model_copy(deep=True)
+    if chat_request.tools is not None:
+        existing_tool_ids = {t.tool_id for t in resolved.tools}
+        for tool_name in chat_request.tools:
+            if tool_name not in existing_tool_ids:
+                resolved.tools.append(ToolSpec(tool_id=tool_name, enabled=True))
+            else:
+                for t in resolved.tools:
+                    if t.tool_id == tool_name:
+                        t.enabled = True
+    elif chat_request.use_rag and not any(t.enabled for t in resolved.tools):
+        resolved.tools.append(ToolSpec(tool_id="hybrid_document_search", enabled=True))
+    return resolved
+
+
 @router.post(
     "",
     response_model=ChatResponse,
@@ -98,20 +117,8 @@ async def chat(
             is_admin=current_user.is_admin,
         )
 
-        # Attach/enable tools on agent_config:
-        agent_config = agent_config.model_copy(deep=True)
-        if chat_request.tools is not None:
-            existing_tool_ids = {t.tool_id for t in agent_config.tools}
-            for tool_name in chat_request.tools:
-                if tool_name not in existing_tool_ids:
-                    agent_config.tools.append(ToolSpec(tool_id=tool_name, enabled=True))
-                else:
-                    for t in agent_config.tools:
-                        if t.tool_id == tool_name:
-                            t.enabled = True
-        elif not any(t.enabled for t in agent_config.tools):
-            # Default to providing hybrid_document_search tool so chat agent can search dynamically
-            agent_config.tools.append(ToolSpec(tool_id="hybrid_document_search", enabled=True))
+        # Attach/enable requested tools (only auto-attach RAG search when use_rag=True)
+        agent_config = _prepare_turn_agent_config(agent_config, chat_request)
 
         result, resolved_model = await execute_agent(
             message=chat_request.message,
@@ -210,19 +217,8 @@ async def chat_stream(
         is_admin=current_user.is_admin,
     )
 
-    # Attach/enable tools on agent_config:
-    agent_config = agent_config.model_copy(deep=True)
-    if chat_request.tools is not None:
-        existing_tool_ids = {t.tool_id for t in agent_config.tools}
-        for tool_name in chat_request.tools:
-            if tool_name not in existing_tool_ids:
-                agent_config.tools.append(ToolSpec(tool_id=tool_name, enabled=True))
-            else:
-                for t in agent_config.tools:
-                    if t.tool_id == tool_name:
-                        t.enabled = True
-    elif not any(t.enabled for t in agent_config.tools):
-        agent_config.tools.append(ToolSpec(tool_id="hybrid_document_search", enabled=True))
+    # Attach/enable requested tools (only auto-attach RAG search when use_rag=True)
+    agent_config = _prepare_turn_agent_config(agent_config, chat_request)
 
     async def sse_event_generator():
         try:
