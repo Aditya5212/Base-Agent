@@ -1,13 +1,18 @@
 # Base Agent — Architecture & Agent Design
 
-This document serves as the comprehensive architectural specification for **Base Agent**, detailing the conversational agent implementation, persistence layer, LLM provider integration, repository structure, and the **Agent Builder & Dynamic Workflow Engine** platform (Phases 1 & 2).
+This document serves as the comprehensive architectural specification for **Base Agent**, detailing the conversational agent implementation, persistence layer, LLM provider integration, repository structure, the **Agent Builder, Declarative Workflow Engine & Tool Builder Platform**, and the **Next.js 16 Web Workspace** (`frontend/`).
 
-## Verified execution scope — 2026-11-01
+## Verified execution scope — 2026-11-29 (updated from 2026-11-01)
 
-The current supported capabilities are exposed by `GET /api/v1/workflows/capabilities`. See [audit remediation status](AUDIT_REMEDIATION_2026-11-01.md) for implementation, verification, migration requirements, and remaining work.
+The current supported capabilities are exposed by `GET /api/v1/workflows/capabilities`. See [audit remediation status](AUDIT_REMEDIATION_2026-11-01.md) and [Nov 18 project audit](PROJECT_AUDIT_2026-11-18.md) for implementation, verification, migration requirements, and remaining work, and [frontend setup & milestones](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md) for the UI roadmap (UI 0 complete; UI 1–UI 6 planned).
 
 - Eight node types execute today. `parallel`, `subgraph`, static fan-out, and JSONPath routing are rejected before saving/running; their schemas reserve future features.
-- Runs use internal `workflow:` checkpoint identities and immutable graph snapshots. Chat cannot use this reserved namespace. Approval payloads are persisted; deadlines are checked on resume. Legacy paused runs without snapshots must be restarted.
+- Runs use internal `workflow:` checkpoint identities, immutable graph snapshots, worker leases/heartbeats, ordered redacted trace events (`/events`, `/state`), and cooperative pause/cancel/resume controls. Approval payloads are persisted (`workflow_run_continuations`); deadlines are checked on resume. Legacy paused runs without snapshots must be restarted.
+- **Nov 29 reliability fixes (verified offline; live PostgreSQL verification gated on `TEST_DATABASE_URL`):**
+  - Exhausted `WorkflowDispatch` attempts atomically transition still-`PENDING` runs to `FAILED` and emit a redacted `dispatch_exhausted` event.
+  - `execute_claimed_run` completes dispatch-payload setup before starting `_run_heartbeat_loop` and always stops/cancels the heartbeat task in `finally`.
+  - HTTP transport retries live in `HttpToolExecutor` and are allowed only for read-only methods (`GET`, `HEAD`, `OPTIONS`) or `is_idempotent=True` configs (with a non-empty case-insensitive `X-Idempotency-Key`, generated once per logical invocation when omitted; duplicate header spellings rejected at config validation). Ambiguous write failures (`TimeoutException`, `ReadError`, `RemoteProtocolError`, write 5xx) classify on `WorkflowToolInvocation` as `uncertain`.
+  - `WorkflowRun.has_caller_thread` (backfilled via `20261129_0001_workflow_caller_thread.py` using `thread_id <> 'wf_run_' || id::text`) and shared `resolve_effective_thread_id` align workflow `retrieve` nodes and RAG research tools (`tool_call`) even for caller-supplied `wf_run_*` thread IDs while keeping synthetic run IDs `global_only`.
 - Agent tools execute in a bounded model/tool loop. Structured JSON and guardrail output checks run before protected SSE responses are emitted; these responses buffer the final answer. Unsupported provider, memory, fusion, and tool-override settings fail explicitly.
 - Knowledge ingestion, storage, and retrieval support both **User Global Scope** and **Thread Scoped Isolation** managed by a centralized `retrieval_service`:
   - Four explicit retrieval modes: `global_only` (default when no thread is supplied, strictly preventing thread document leakage), `thread_only` (strictly scoped to the active conversation), `thread_with_global` (active thread knowledge supplemented by global documents), and `all_user` (cross-thread admin/user search).
@@ -36,20 +41,25 @@ Base-Agent/
 ├── .python-version             # Python version pin (3.12)
 ├── .env.example                # Documented environment variables template
 ├── .env                        # Local secret configurations (git-ignored)
-├── Dockerfile                  # Production multi-stage Docker build
-├── docker-compose.yml          # Multi-container orchestration (api + taskiq worker)
+├── Dockerfile                  # Production multi-stage backend Docker build
+├── docker-compose.yml          # Multi-container orchestration (api + worker + frontend)
 ├── docker-compose.override.yml # Local development overrides (hot-reloading & mounts)
 ├── .dockerignore               # Docker build exclusions
 ├── alembic.ini                 # Alembic migration configuration
 ├── README.md                   # Project overview, getting started, roadmap
 ├── AGENTS.md                   # System architecture and agent design specifications
+├── AUDIT_REMEDIATION_2026-11-01.md # Nov 1 audit remediation status & verification matrix
+├── PROJECT_AUDIT_2026-11-18.md # Nov 18 audit findings & Nov 29 resolution record
+├── EXECUTION_VISIBILITY_AND_CONTROL_PLAN_2026-11-17.md # Execution controls & leases plan
+├── FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md # Frontend setup, page map & UI 0–UI 6 plan
 ├── TODO.md                     # Roadmap enhancements & observability items
+├── TODO_2026-11-08.md          # Historical follow-up tracker
 ├── Vision_and_Roadmap.md       # Long-term vision and phased milestone specification
 ├── main.py                     # Root development runner (python main.py / uvicorn)
 ├── alembic/                    # Alembic async migration environment
 │   ├── env.py                  # Async migration runner with psycopg3 & model inclusion filters
 │   ├── script.py.mako          # Migration template with pgvector support
-│   └── versions/               # Versioned migration revision scripts
+│   └── versions/               # 14 versioned revisions (initial_schema .. 20261129_0001_workflow_caller_thread)
 ├── app/
 │   ├── __init__.py             # Package init & WindowsSelectorEventLoopPolicy setup
 │   ├── main.py                 # FastAPI application factory, lifespan, CORS, rate limiting & root route
@@ -85,8 +95,9 @@ Base-Agent/
 │   │           ├── storage.py  # Admin-only raw Cloudflare R2 object storage operations
 │   │           ├── agents.py   # Agent Builder CRUD, clone & promotion endpoints
 │   │           ├── structured_schemas.py # JSON Schema registration & validation endpoints
-│   │           ├── workflows.py# Dynamic Workflow Engine CRUD, compilation & execution endpoints
-│   │           └── tools.py    # Dynamic Tool CRUD, test-execution & system tool listing
+│   │           ├── workflows.py# Dynamic Workflow Engine CRUD, visibility, controls & execution
+│   │           ├── tools.py    # Dynamic Tool CRUD, execution & built-in tool listing
+│   │           └── users.py    # User management CRUD & /users/me identity endpoint
 │   ├── models/                 # Database persistence models
 │   │   ├── __init__.py
 │   │   ├── base.py             # Declarative Base & UTC TimestampMixin
@@ -114,9 +125,10 @@ Base-Agent/
 │   │   ├── schema_service.py   # Structured JSON Schema validation and persistence
 │   │   ├── workflow_service.py # Multi-tenant workflow persistence, run lifecycle & execution
 │   │   ├── workflow/           # Declarative Workflow Engine & Graph Compiler
-│   │   │   ├── state.py        # WorkflowState, template interpolation & safe AST evaluator
+│   │   │   ├── state.py        # WorkflowState, template interpolation, AST & effective thread helpers
 │   │   │   ├── validator.py    # Topological validation (START/END connectivity, cycles)
 │   │   │   ├── compiler.py     # StateGraph compiler (JSON -> LangGraph StateGraph)
+│   │   │   ├── tracing.py      # Redacted WorkflowRunEvent tracer & session/event hooks
 │   │   │   ├── middleware/     # Curated middleware pipeline (ModelRetry, ModelFallback)
 │   │   │   └── nodes/          # Node builders (chat, retrieve, conditional, code, human, tool)
 │   │   ├── tool_service.py     # Dynamic tool CRUD, secret masking & test execution
@@ -140,42 +152,44 @@ Base-Agent/
 │   │   └── r2_storage.py       # Cloudflare R2 / S3 object storage service
 │   └── tasks/                  # Taskiq asynchronous distributed worker tasks
 │       ├── __init__.py
-│       └── document_tasks.py   # process_document_task worker task
+│       ├── document_tasks.py   # process_document_task worker task
+│       └── workflow_tasks.py   # execute_workflow_task worker with lease & heartbeat
+├── frontend/                   # Next.js 16 App Router workspace (UI 0 complete)
+│   ├── Dockerfile              # Multi-stage Node 24 standalone runtime (UID 1001 nextjs)
+│   ├── .env.example            # NEXT_PUBLIC_API_BASE_URL & default mock identity vars
+│   ├── .nvmrc                  # Pinned Node 24 LTS version
+│   ├── next.config.ts          # Standalone output & baseline security headers
+│   ├── openapi.snapshot.json   # Checked-in FastAPI OpenAPI snapshot
+│   ├── package.json            # npm scripts (dev, build, lint, typecheck, test, test:e2e, generate:api)
+│   ├── vitest.config.mts       # Vitest + jsdom configuration
+│   ├── playwright.config.ts    # Playwright Chromium E2E configuration
+│   ├── scripts/
+│   │   └── generate-api.mjs    # OpenAPI TypeScript generator (live API or snapshot fallback)
+│   ├── src/
+│   │   ├── app/                # App Router pages (/, /agents, /settings/profile)
+│   │   ├── components/         # Shared Providers, AppShell & StatusBadge
+│   │   ├── features/           # Auth mock switcher, AgentsView, ProfileView & Vitest specs
+│   │   └── lib/                # Env config, OpenAPI types, fetch client & TanStack Query hooks
+│   └── e2e/
+│       └── ui0-workspace.spec.ts # Browser E2E tests (keyboard nav, refresh, tenant isolation)
 ├── scripts/
+│   ├── live_api_checkpoint.py       # Live API verification helper
+│   ├── reset_db_and_seed_root.py    # Development DB reset & root seed script
 │   ├── test_rag_live.py             # Interactive script testing live RAG + PGVector + FTS + RRF
 │   ├── test_deepseek_live.py        # Interactive script testing live DeepSeek + PostgreSQL turns
 │   ├── test_deepseek_stream_live.py # Interactive script testing live DeepSeek SSE streaming
 │   ├── test_lightrag_live.py        # Interactive script testing live LightRAG + PGTableGraphStorage
 │   ├── test_taskiq_live.py          # Interactive script testing live Taskiq dispatch and PG queue
+│   ├── test_user_management_live.py # Interactive live user CRUD & isolation script
 │   ├── test_workflow_live.py        # Interactive script testing live Workflow Engine + Graph Compiler
 │   ├── test_multi_agent_structured_workflow.py # Interactive multi-agent advisory council workflow
 │   └── test_rag_research_tools_live.py # Interactive live Modular RAG Research Tool Suite verification
 └── tests/
     ├── __init__.py
-    ├── conftest.py             # Pytest session setup & database table auto-initialization
-    ├── test_api.py             # API route tests (health, ping, chat, multimodal images)
-    ├── test_auth.py            # Authentication, UserContext, and tenant isolation tests
-    ├── test_storage_api.py     # Object storage endpoint tests
-    ├── test_config.py          # Settings validation & URL normalization tests
-    ├── test_agent.py           # Multi-turn memory & thread isolation tests
-    ├── test_agents.py          # AgentConfig validation, Agent CRUD, cloning, LRU cache & isolation
-    ├── test_structured_schemas.py # JSON Schema registration & validation endpoints
-    ├── test_llm.py             # DeepSeek model registry & alias resolution tests
-    ├── test_document_loader.py # MarkItDown parser tests
-    ├── test_text_splitter.py   # Token chunking & header tracking tests
-    ├── test_embedding.py       # Embedding factory tests
-    ├── test_rate_limit.py      # slowapi rate limiter tests
-    ├── test_retriever.py       # RRF fusion logic tests
-    ├── test_documents_api.py   # Document upload, search, and delete endpoint tests
-    ├── test_rag_agent.py       # RAG-augmented agent execution and streaming tests
-    ├── test_rag_providers.py   # Pluggable RAG framework and provider tests
-    ├── test_rag_tools.py       # Modular RAG research tools unit and integration tests
-    ├── test_tools_api.py       # Tool Builder platform, executors, CRUD & workflow execution tests
-    ├── test_taskiq.py          # Taskiq task queue and broker lifecycle tests
-    ├── test_thread_reliability.py # Thread knowledge reliability, scope isolation, dual-layer & durable deletion tests
-    ├── test_workflow_compiler.py# Workflow topological validation & compiler tests
-    ├── test_workflow_nodes.py  # Node builder unit tests (code sandboxing, chat, retrieval)
-    └── test_workflows_api.py   # Workflow CRUD, execution & multi-tenant isolation tests
+    ├── conftest.py             # Pytest session setup & isolated TEST_DATABASE_URL fixture
+    ├── test_*.py               # Core unit & offline API/service regression tests
+    ├── offline/                # Fast offline contract, visibility, control & recovery suites
+    └── integration/            # Explicitly enabled PostgreSQL suites (--run-integration + TEST_DATABASE_URL)
 ```
 
 ---
@@ -439,10 +453,10 @@ Real-time token and reasoning event streaming over HTTP via **Server-Sent Events
 | `GET` | `/api/v1/documents/{document_id}` | Document Details | Metadata, status, retry count, chunk count, `thread_id`, and presigned download URL |
 | `GET` | `/api/v1/documents/{document_id}/chunks` | Inspect Chunks | Granular inspection of document text chunks & headers |
 | `POST` | `/api/v1/documents/{document_id}/reindex` | Re-index Document | Re-chunks/re-indexes from R2 source with new preset and purges graph |
+| `POST` | `/api/v1/documents/{document_id}/retry` | Retry Document | Restarts background parsing/indexing for a failed or stuck document |
 | `GET` | `/api/v1/documents/{document_id}/download` | View / Download Document | Streams binary from R2 with `?inline=true` browser preview support |
 | `DELETE` | `/api/v1/documents/{document_id}` | Cascade Delete | Purges from R2, PGVector chunks, LightRAG graph, and database |
-| `POST` | `/api/v1/documents/search` | Direct Hybrid Search | Direct Hybrid Search (Dense HNSW + FTS GIN + RRF fusion) supporting optional `thread_id` scoping |
-| `POST` | `/api/v1/documents/search` | Direct Hybrid Search | Hybrid retrieval (Dense + FTS + RRF) with preset tuning |
+| `POST` | `/api/v1/documents/search` | Direct Hybrid Search | Direct Hybrid Search (Dense HNSW + FTS GIN + RRF fusion) supporting optional `thread_id` scoping & presets |
 
 ### Object Storage Management (`/api/v1/storage` — Admin Only)
 | Method | Path | Summary | Description |
@@ -452,7 +466,18 @@ Real-time token and reasoning event streaming over HTTP via **Server-Sent Events
 | `POST` | `/api/v1/storage/upload` | Direct Upload | Uploads asset under deterministic user namespace (Root only) |
 | `GET` | `/api/v1/storage/objects/{key}` | Object Details | Metadata, size, content-type, and presigned URL (Root only) |
 | `GET` | `/api/v1/storage/download/{key}` | Download Object | Streams binary file directly from Cloudflare R2 (Root only) |
+| `DELETE` | `/api/v1/storage/objects/{key}` | Delete Object | Deletes raw object from Cloudflare R2 (Root only) |
 | `POST` | `/api/v1/storage/presigned-url` | Generate Presigned URL | Generates temporary PUT (direct client upload) or GET URL (Root only) |
+
+### User Management (`/api/v1/users`)
+| Method | Path | Summary | Description |
+| ------ | ---- | ------- | ----------- |
+| `POST` | `/api/v1/users` | Create User | Registers a user profile and auto-provisions a default agent |
+| `GET` | `/api/v1/users` | List Users | Paginated user listing with optional search/filters (`admin` only) |
+| `GET` | `/api/v1/users/me` | Current Profile | Profile and optional resource stats for current `UserContext` |
+| `GET` | `/api/v1/users/{user_id}` | Get User | Retrieves user profile & stats (self or `admin`) |
+| `PUT` | `/api/v1/users/{user_id}` | Update User | Modifies user profile fields (`admin` required for role elevation) |
+| `DELETE` | `/api/v1/users/{user_id}` | Cascade Delete User | Deletes user and cascades across R2, vectors, checkpoints, and DB |
 
 ### Agent Management (`/api/v1/agents`)
 | Method | Path | Summary | Description |
@@ -478,17 +503,24 @@ Real-time token and reasoning event streaming over HTTP via **Server-Sent Events
 ### Workflow Engine & Execution (`/api/v1/workflows`)
 | Method | Path | Summary | Description |
 | ------ | ---- | ------- | ----------- |
+| `GET` | `/api/v1/workflows/capabilities` | Supported Capabilities | Returns supported node types, features, and execution limits |
 | `POST` | `/api/v1/workflows` | Create Workflow | Registers workflow with node & edge graph after topological validation |
 | `GET` | `/api/v1/workflows` | List Workflows | Lists user workflows with pagination and search |
 | `GET` | `/api/v1/workflows/{workflow_id}` | Get Workflow | Retrieves graph topology, nodes, edges, and validation schemas |
 | `PUT` | `/api/v1/workflows/{workflow_id}` | Update Workflow | Updates workflow graph, re-validates topology, increments version |
 | `DELETE` | `/api/v1/workflows/{workflow_id}` | Delete Workflow | Cascades deletion of workflow and all execution run logs |
 | `POST` | `/api/v1/workflows/validate` | Validate Graph | Dry-run topological validation of nodes and edges without saving |
-| `POST` | `/api/v1/workflows/{workflow_id}/run` | Execute Workflow | Runs compiled state graph with persistent checkpointing |
+| `POST` | `/api/v1/workflows/{workflow_id}/run` | Execute Workflow | Queues workflow execution (`202 Accepted`) with snapshot & persistent checkpointing |
 | `GET` | `/api/v1/workflows/{workflow_id}/runs` | List Runs | Lists historical runs and outcomes for a workflow |
 | `GET` | `/api/v1/workflows/runs/{run_id}` | Run Details | Inspects status, execution traces, node history, and error logs |
-| `POST` | `/api/v1/workflows/runs/{run_id}/resume` | Resume Run | Resumes an INTERRUPTED workflow with human decision input |
+| `GET` | `/api/v1/workflows/runs/{run_id}/events` | Run Events | Cursor-paginated ordered trace events (`after_sequence`, `limit`) |
+| `GET` | `/api/v1/workflows/runs/{run_id}/state` | Run State | Inspects redacted state variables, current node, pending approval, and supported controls |
+| `POST` | `/api/v1/workflows/runs/{run_id}/resume` | Resume Run | Queues continuation (`202 Accepted`) of an `INTERRUPTED` or `PAUSED` workflow run |
+| `POST` | `/api/v1/workflows/runs/{run_id}/pause` | Pause Run | Requests cooperative pause (`202 Accepted`) at next node boundary |
+| `POST` | `/api/v1/workflows/runs/{run_id}/cancel` | Cancel Run | Requests cancellation (`202 Accepted`); inactive paused/interrupted runs cancel immediately |
 | `POST` | `/api/v1/workflows/{workflow_id}/nodes/{node_id}/knowledge` | Attach Node Knowledge | Dynamically configures or overrides per-node RAG provider settings |
+| `POST` | `/api/v1/workflows/reconcile-stale` | Reconcile Stale Runs | Transitions stale leased/stranded runs (`admin` only) |
+| `POST` | `/api/v1/workflows/dispatches/retry` | Retry Dispatches | Retries pending workflow dispatches and marks exhausted rows failed (`admin` only) |
 
 ### Dynamic Tool Builder & Registry (`/api/v1/tools`)
 | Method | Path | Summary | Description |
@@ -551,10 +583,14 @@ API Request (upload/reindex)
        └── 6. Updates document status to INDEXED or FAILED
 ```
 
+### Dual Worker Responsibilities (`app/tasks/`):
+- **`document_tasks.py` (`process_document_task`)**: Streams uploaded documents from Cloudflare R2, parses via MarkItDown, chunks, embeds, indexes into PGVector/FTS, and updates `Document` status (`INDEXED` / `FAILED`). Falls back to FastAPI `BackgroundTasks` if the Taskiq broker is unavailable.
+- **`workflow_tasks.py` (`execute_workflow_task`)**: Executes durable queued workflow runs with atomic claim & fencing tokens (`claim_workflow_run`), periodic lease heartbeats (started after dispatch-payload setup and torn down in `finally`), and cooperative pause/cancel checkpoints. Initial and resume dispatches are persisted in `workflow_dispatches` so outages retry and exhausted attempts transition `PENDING` runs to `FAILED` with a redacted `dispatch_exhausted` event.
+
 ### Key Architectural Decisions:
 - **Taskiq 0.12.6 Pinning**: Pinned to the 0.12.6 stable release to maintain strict compatibility with `taskiq-pg`'s serialization layer.
 - **Worker Payload Optimization**: Large file payloads (up to 25 MB) are **never** passed across PostgreSQL message broker tables. Instead, tasks pass lightweight identifiers (`document_id`, `r2_key`, `user_id`, `filename`, `content_type`), and the background worker streams the raw file directly from Cloudflare R2.
-- **Dual-Dispatch Fallback**: Document upload and re-index endpoints attempt `process_document_task.kiq(...)`. If the broker is uninitialized (e.g. unit tests without background broker), it automatically falls back to in-process FastAPI `BackgroundTasks`.
+- **Document Dual-Dispatch Fallback**: Document upload and re-index endpoints attempt `process_document_task.kiq(...)`. If the broker is uninitialized (e.g. unit tests without background broker), it automatically falls back to in-process FastAPI `BackgroundTasks`.
 
 ---
 
@@ -564,7 +600,7 @@ Database schema evolution is managed via async **Alembic** (`alembic/`):
 
 ### Architecture & Isolation:
 - **Migration Driver**: Uses `postgresql+psycopg://` with an async SQLAlchemy engine inside [`alembic/env.py`](alembic/env.py).
-- **Target Metadata Isolation (`include_name`)**: Only tables registered in application ORM `Base.metadata` (`users`, `threads`, `thread_assets`, `documents`, `document_chunks`, `agents`, `structured_schemas`, `workflows`, `workflow_runs`) and `alembic_version` are managed by Alembic. External tables managed by other subsystems (`lightrag_*`, `checkpoint_*`, `langchain_pg_*`, `taskiq_*`) are strictly excluded from autogeneration diffs.
+- **Target Metadata Isolation (`include_name`)**: Only tables registered in application ORM `Base.metadata` (`users`, `threads`, `thread_assets`, `documents`, `document_chunks`, `agents`, `structured_schemas`, `tools`, `workflows`, `workflow_runs`, `workflow_run_events`, `workflow_run_continuations`, `workflow_dispatches`, `workflow_tool_invocations`) and `alembic_version` are managed by Alembic. External tables managed by other subsystems (`lightrag_*`, `checkpoint_*`, `langchain_pg_*`, `taskiq_*`) are strictly excluded from autogeneration diffs.
 - **Transaction Safety**: `run_async_migrations()` executes `await connection.commit()` to ensure DDL changes are persisted cleanly on serverless PostgreSQL (Neon).
 - **Programmatic Startup Migration**: [`app/core/database.py`](app/core/database.py) executes `run_migrations()` (`alembic upgrade head`) automatically inside the FastAPI `lifespan` handler before incoming requests are accepted.
 
@@ -601,9 +637,10 @@ The project includes production-hardened Docker and Docker Compose definitions:
 3. **Health Check**: Native `curl -f http://localhost:8000/api/v1/ping || exit 1` probe every 30s.
 
 ### Orchestration (`docker-compose.yml`):
-- **`api` service**: Runs FastAPI web server (`uvicorn app.main:app --host 0.0.0.0 --port 8000`).
-- **`worker` service**: Runs distributed Taskiq worker (`taskiq worker app.core.taskiq:broker app.tasks.document_tasks`).
-- **`docker-compose.override.yml`**: Optional local development override mounting code into containers with hot-reload enabled.
+- **`api` service**: Runs FastAPI web server (`uvicorn app.main:app --host 0.0.0.0 --port 8000`) with `/api/v1/health` readiness probe.
+- **`worker` service**: Runs distributed Taskiq worker (`taskiq worker app.core.taskiq:broker app.tasks.document_tasks`) once `api` is healthy (extend command with `app.tasks.workflow_tasks` when executing queued workflows in compose).
+- **`frontend` service**: Multi-stage Next.js 16 standalone production build (`frontend/Dockerfile`, `node:24-alpine`, unprivileged UID 1001 `nextjs`, port `3000`, `/agents` health check, build-time `NEXT_PUBLIC_*` args).
+- **`docker-compose.override.yml`**: Optional local development override mounting code into backend containers with hot-reload enabled.
 
 ---
 
@@ -636,9 +673,10 @@ To eliminate database overhead on every conversational turn, resolved agent conf
 
 Phase 2 introduces a **production-grade declarative workflow engine** that compiles JSON graph definitions into executable LangGraph `StateGraph(WorkflowState)` state machines.
 
-### 1. Data Models (`workflows` & `workflow_runs`)
+### 1. Data Models (`workflows`, `workflow_runs`, Events, Dispatches & Continuations)
 - **`workflows` table**: Stores graph topology (`nodes` JSONB, `edges` JSONB), optional `input_schema` and `output_schema`, recursion limits (default 25), and versioning.
-- **`workflow_runs` table**: Persists run status (`PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `INTERRUPTED`), input data, output data, error messages, and execution traces (`node_history`).
+- **`workflow_runs` table**: Persists run status (`PENDING`, `RUNNING`, `PAUSED`, `INTERRUPTED`, `COMPLETED`, `FAILED`, `CANCELLED`), immutable graph snapshot, caller thread scoping (`thread_id`, `has_caller_thread`), worker lease/fencing fields, `control_request`, input/output data, error messages, and execution traces (`node_history`).
+- **`workflow_run_events`, `workflow_run_continuations`, `workflow_dispatches`, `workflow_tool_invocations`**: Store monotonic redacted execution trace events (`app/services/workflow/tracing.py`), durable HITL approval continuation payloads, retryable broker dispatch tracking (`EXHAUSTED` -> `FAILED` reconciliation), and per-tool invocation records (`uncertain` outcome preservation on ambiguous writes).
 
 ### 2. Node Types & Discriminated Union (`app/schemas/workflow.py`)
 All nodes inherit from `BaseNodeModel` and deserialize via a discriminated union on `type`:
@@ -648,11 +686,11 @@ All nodes inherit from `BaseNodeModel` and deserialize via a discriminated union
 | **`start`** | `StartNodeConfig` | Entry point. Ingests inputs, validates against `input_schema`, seeds `initial_variables`. |
 | **`end`** | `EndNodeConfig` | Terminal node. Validates against `output_schema`, returns `response_variable` or full state. |
 | **`chat`** | `ChatNodeConfig` | LLM invocation. Renders prompts via template engine, wraps execution in `ModelRetry` and `ModelFallback` middlewares. |
-| **`retrieve`** | `RetrieveNodeConfig` | Knowledge retrieval. Queries Hybrid Search (PGVector + FTS) with tenant scoping and top-$k$ slicing. |
+| **`retrieve`** | `RetrieveNodeConfig` | Knowledge retrieval. Resolves effective thread via `resolve_effective_thread_id` (`has_caller_thread`) and queries Hybrid/LightRAG/Multi-Query via `RetrievalScope`. |
 | **`conditional`** | `ConditionalNodeConfig` | Router node. Evaluates AST expressions, variable comparisons, regex, and routes to matching branch or fallback. |
-| **`code`** | `CodeNodeConfig` | Python execution. Runs code in an AST-inspected restricted sandbox with forbidden call/import guards and timeouts. |
-| **`human_approval`** | `HumanApprovalNodeConfig` | HITL review. Triggers LangGraph `interrupt()`, moves run to `INTERRUPTED` until resumed via API. |
-| **`tool_call`** | `ToolCallNodeConfig` | Executes built-in tools (`calculator`, `datetime`) or hybrid search with retry and error catching. |
+| **`code`** | `CodeNodeConfig` | Trusted Python execution in a killable child process with AST module whitelist checks and timeouts. |
+| **`human_approval`** | `HumanApprovalNodeConfig` | HITL review. Triggers LangGraph `interrupt()`, moves run to `INTERRUPTED` until resumed via `/resume` continuation queue. |
+| **`tool_call`** | `ToolCallNodeConfig` | Executes built-in tools, custom dynamic tools (`http`, `code`, `database`), or user/thread-scoped RAG research tools via `resolve_effective_thread_id`, persisting `WorkflowToolInvocation` outcomes (`uncertain` on ambiguous HTTP writes). |
 | **`subgraph`** | `SubgraphNodeConfig` | Reserved; rejected by validation until implemented. |
 | **`parallel`** | `ParallelNodeConfig` | Reserved; rejected by validation until implemented. |
 
@@ -725,10 +763,10 @@ Custom tools are persisted in PostgreSQL (`tools` table) via [`app/models/tool.p
 
 ### 2. Specialized Execution Engines (`app/services/tool_executors/`)
 - **`HttpToolExecutor`**:
-  - Executes asynchronous HTTP requests via `httpx.AsyncClient`.
-  - Supports URL, header, and query parameter template string interpolation (`{variable_name}`).
+  - Executes asynchronous HTTP requests via `httpx.AsyncClient` and owns transport retry policy across both workflow `ToolCallNode` calls and direct `/tools/{tool_id}/execute` calls.
+  - Supports URL, header, and query parameter template string interpolation (`{variable_name}`), plus case-insensitive unique header validation (`validate_unique_header_names`).
   - Built-in authentication handlers: `Bearer`, `ApiKey` (header or query), and `Basic` auth.
-  - Automatic exponential backoff retries on transient 5xx/network errors via `tenacity`.
+  - Retries transient transport/5xx errors only for read-only methods (`GET`, `HEAD`, `OPTIONS`) or `is_idempotent=True` configs carrying a non-empty `X-Idempotency-Key` (case-insensitive header lookup, auto-generating one key per logical invocation when omitted). Ambiguous failures on non-read-only calls (`TimeoutException`, `ReadError`, `RemoteProtocolError`, write 5xx) raise `AmbiguousHttpToolOutcomeError` so workflow execution records `uncertain` instead of re-sending side effects.
   - Optional JSONPath extraction for isolating target response payloads.
 - **`CodeToolExecutor`**:
   - Trusted Python transformations in child processes; timeout and cancellation terminate and reap the process. Hostile code requires additional operating-system isolation.
@@ -755,20 +793,35 @@ Located in [`app/services/tool_registry.py`](app/services/tool_registry.py):
 
 ---
 
-## 17. Future Roadmap: Phase 3.2 & Beyond
+## 17. Web Workspace Frontend (`frontend/`, UI 0 Complete)
 
-- **Phase 3.2 (Observability & Production Monitoring)**:
-  - OpenTelemetry tracing and Prometheus metrics exporter.
-  - Langfuse / Arize Phoenix LLM trace instrumentation.
-- **Phase 4 (Orchestration & Advanced Primitives)**:
-  - Subgraph nesting and cross-workflow invocation.
-  - Dynamic map-reduce over large datasets.
-- **Phase 5 (Visual Frontend)**:
-  - Next.js 15 drag-and-drop canvas (React Flow) with real-time SSE execution visualization.
+Base Agent includes a standalone Next.js 16 App Router workspace in [`frontend/`](frontend/) implementing **UI 0 · Connected Workspace** per [FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md):
+
+- **Stack & Configuration**: Next.js 16 (`output: "standalone"` with HTTP security headers in `next.config.ts`), React 19, TypeScript 5, Tailwind CSS v4 (`@tailwindcss/postcss`), TanStack Query v5, and `lucide-react`.
+- **Routes Shipped (UI 0)**:
+  - `/` -> redirects to `/agents`.
+  - `/agents` -> connected agent catalog (`GET /api/v1/agents`) with backend readiness/degraded banner (`GET /api/v1/ping` + `/api/v1/health` + `/api/v1/workflows/capabilities`) distinguishing offline API, 503 initialization, empty catalog, and populated lists with explicit Retry recovery.
+  - `/settings/profile` -> mock developer tenant switcher (`X-User-ID`, `X-User-Role`) & live `GET /api/v1/users/me` profile + resource stats.
+- **API Client & Tenant Cache Isolation (`frontend/src/lib/api/`)**:
+  - Single fetch client injecting `X-User-ID` and `X-User-Role` headers across every request, normalizing FastAPI string and validation-array error envelopes.
+  - `generate:api` script compiles `src/lib/api/schema.d.ts` via `openapi-typescript` from live `/api/v1/openapi.json` or checked-in `frontend/openapi.snapshot.json`.
+  - Tenant switches in `MockAuthProvider` cancel and clear the TanStack Query cache (`queryClient.clear()`) before re-fetching tenant-scoped queries.
+- **Verification**: Vitest + Testing Library unit/component suite (`npm run test`), TypeScript check (`npm run typecheck`), ESLint (`npm run lint`), production build (`npm run build`), and Playwright Chromium E2E tests (`npm run test:e2e`).
 
 ---
 
-## 18. Design Principles
+## 18. Future Roadmap: Phase 3.2, Versioning & UI 1–6
+
+- **Phase 3.2 (Observability & Production Monitoring)**:
+  - Persisted redacted `WorkflowRunEvent` tracing is active; OpenTelemetry tracing, Prometheus metrics exporter, and external LLM trace instrumentation remain planned.
+- **Phase 4 (Versioning Foundation & Orchestration Primitives)**:
+  - Pinned tool, agent, and structured-schema revisions per workflow run, followed by subgraph nesting and parallel/map-reduce orchestration.
+- **Phase 5 (Web Workspace Milestones UI 1–UI 6)**:
+  - Progressively build Agent Editor & Playground (UI 1), Knowledge Library & Thread Assets (UI 2), Workflow Run Viewer & Control (UI 3), Tools & Schemas Lab (UI 4), Visual Drag-and-Drop DAG Canvas (UI 5), and Admin/Operator Surfaces (UI 6).
+
+---
+
+## 19. Design Principles
 
 1. **Stateless API, Stateful Graph**: FastAPI endpoints remain stateless; conversation and workflow states are persisted across turns via the checkpointer.
 2. **Database Connections**: SQLAlchemy/PGVector share an engine; checkpointing has a dedicated psycopg pool. Taskiq uses asyncpg, LightRAG manages its own connections, and document operation locks use dedicated nonpooled connections.

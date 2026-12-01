@@ -1,10 +1,10 @@
 # Base Agent
 
-An extensible AI agent backend and **declarative workflow engine** built with FastAPI and LangGraph. Base Agent combines persistent conversations, agent configuration, tools, and declarative JSON graphs compiled into stateful LangGraph state machines.
+An extensible AI agent backend, **declarative workflow engine**, and **Next.js builder workspace** built with FastAPI, LangGraph, and Next.js 16. Base Agent combines persistent conversations, configurable agents, encrypted custom tools, and declarative JSON graphs compiled into durable LangGraph state machines.
 
-Current execution support and outstanding release gates are tracked in [Audit remediation — 2026-11-01](AUDIT_REMEDIATION_2026-11-01.md). The workflow compiler supports eight node types; parallel/subgraph execution remains planned. Code execution is for trusted transformations and is terminated on timeout.
+Current execution support and outstanding release gates are tracked in [Audit remediation — 2026-11-01](AUDIT_REMEDIATION_2026-11-01.md) and [Project audit — 2026-11-18](PROJECT_AUDIT_2026-11-18.md). All four reliability findings from the 18 November audit are resolved in code and verified offline; live PostgreSQL verification (including migration backfill and worker recovery) remains gated on a disposable `TEST_DATABASE_URL`. The workflow compiler supports eight executable node types; parallel/subgraph execution remains planned. Code execution is for trusted transformations and is terminated on timeout.
 
-Tests run offline by default. To include database tests, set `TEST_DATABASE_URL` to a **disposable** PostgreSQL/pgvector database and run `pytest --run-integration`; this applies migrations to that test database. Apply the new Alembic revision before using the changed application models. Existing LightRAG workspaces with punctuation or long identities require reindexing under the new workspace names.
+Backend tests run offline by default. To include database tests, set `TEST_DATABASE_URL` to a **disposable** PostgreSQL/pgvector database and run `pytest --run-integration`; this applies migrations to that test database. Apply all pending Alembic revisions (`alembic upgrade head`, up through `workflow_caller_thread`) before using updated application models. Existing LightRAG workspaces with punctuation or long identities require reindexing under the current workspace naming scheme. Frontend setup and milestone progress are tracked in [Frontend setup & milestones](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md).
 
 ---
 
@@ -12,9 +12,10 @@ Tests run offline by default. To include database tests, set `TEST_DATABASE_URL`
 
 - **Phase 0.5 (Infrastructure baseline):** Async Alembic migrations, Taskiq PostgreSQL background task queue, development identity and ownership checks, rate limiting, and Docker packaging. Verified authentication and remaining deployment gates are deferred.
 - **Phase 1 (Agent Configuration Core & Schemas — ✅ Complete):** Database-persisted custom agents with JSONB configs, auto-seeded default assistant, in-memory LRU config caching, and JSON Schema Draft 2020-12 registry.
-- **Phase 2 (Workflow execution baseline):** Eight executable node types, conditional routing, retry/fallback wrappers, isolated persistent checkpoints, approval/resume, payload validation, and graph snapshots. Two additional schema node types (`parallel`, `subgraph`) are reserved and rejected until implemented.
+- **Phase 2 (Workflow Execution, Visibility & Recovery — ⚙️ Offline Verified / Live DB Gate Pending):** Eight executable node types, conditional routing, retry/fallback wrappers, isolated persistent checkpoints, approval/resume, payload validation, graph snapshots, ordered trace events (`/events`), redacted state inspection (`/state`), pause/cancel controls, leased Taskiq worker heartbeats, dispatch-exhaustion terminal failure recovery, caller-thread scope preservation (`has_caller_thread`), and HTTP idempotency-key retry safety. Two additional schema node types (`parallel`, `subgraph`) are reserved and rejected until implemented.
 - **Phase 3 (Tool Builder & Knowledge Integration — ✅ Complete):** Dynamic tool builder supporting HTTP/REST APIs, AST-sandboxed Python code execution, and read-only SQL queries with symmetric Fernet encryption at rest; runtime dynamic Pydantic schema compilation and LangChain `BaseTool` registry; per-node knowledge attachment; modular RAG research suite (Exploitation vs Exploration).
-- **Phase 3.2 (Observability & Production Monitoring — 🚧 In Progress):** OpenTelemetry distributed tracing, Prometheus metrics exporter, and LLM observability instrumentation.
+- **Phase 3.2 (Observability & Production Monitoring — 🚧 In Progress):** Workflow trace event persistence is active; OpenTelemetry distributed tracing, Prometheus metrics exporter, and external LLM trace instrumentation remain in progress.
+- **Frontend UI 0 (Connected Workspace — ✅ Complete):** Next.js 16 App Router workspace (`frontend/`) with left navigation shell, mock `X-User-ID`/`X-User-Role` identity switcher with cache clearing, OpenAPI TypeScript contract client, TanStack Query hooks, API ping/health/capability recovery states, `/agents` catalog, `/settings/profile`, Vitest unit/component suite, and Playwright E2E suite. UI 1–UI 6 remain planned in [FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md).
 
 ---
 
@@ -23,7 +24,9 @@ Tests run offline by default. To include database tests, set `TEST_DATABASE_URL`
 | Layer | Technology |
 | --- | --- |
 | **Backend Framework** | Python 3.12+, FastAPI, Pydantic v2 |
-| **Package Manager** | `uv` (deterministic locking with `uv.lock`) |
+| **Package Managers** | `uv` (`uv.lock` for Python) & `npm` (`package-lock.json` for frontend) |
+| **Frontend Framework** | Next.js 16 (App Router, `standalone` output), React 19, TypeScript 5, Tailwind CSS v4 |
+| **Frontend Data & QA** | TanStack Query v5, `openapi-typescript`, Vitest + Testing Library, Playwright |
 | **Agent & Workflow Engine** | LangGraph, LangChain, Pregel (`StateGraph`, `interrupt()`, `Command`) |
 | **Database & ORM** | PostgreSQL (Neon serverless), SQLAlchemy 2.0 (async), unified `psycopg3` |
 | **Migrations** | Alembic (async psycopg3 runner with table inclusion filters) |
@@ -39,7 +42,7 @@ Tests run offline by default. To include database tests, set `TEST_DATABASE_URL`
 | **Object Storage** | Cloudflare R2 (S3-compatible via `aioboto3` with SigV4 presigned URLs) |
 | **Rate Limiting** | `slowapi` tier-based limiter |
 | **Schema Validation** | `jsonschema` (Draft 2020-12) & Pydantic Discriminated Unions |
-| **Containerization** | Docker (multi-stage) + Docker Compose (API + Taskiq worker) |
+| **Containerization** | Docker (multi-stage backend & Next.js standalone frontend) + Docker Compose (`api` + `worker` + `frontend`) |
 
 ---
 
@@ -52,19 +55,23 @@ Base-Agent/
 ├── .python-version             # Python version pin (3.12)
 ├── .env.example                # Documented configuration template
 ├── Dockerfile                  # Production multi-stage Docker build
-├── docker-compose.yml          # Multi-container orchestration (api + taskiq worker)
+├── docker-compose.yml          # Multi-container orchestration (api + worker + frontend)
 ├── docker-compose.override.yml # Local development overrides (hot-reloading & mounts)
 ├── .dockerignore               # Docker build exclusions
 ├── alembic.ini                 # Alembic migration configuration
 ├── README.md                   # Project overview and getting started
 ├── AGENTS.md                   # Comprehensive architecture and design specifications
+├── AUDIT_REMEDIATION_2026-11-01.md # Nov 1 audit remediation status & test matrix
+├── PROJECT_AUDIT_2026-11-18.md # Nov 18 reliability audit & Nov 29 resolution record
+├── EXECUTION_VISIBILITY_AND_CONTROL_PLAN_2026-11-17.md # Workflow control & lease plan
+├── FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md # Frontend setup & UI 0–UI 6 roadmap
 ├── TODO.md                     # Roadmap enhancements & observability items
 ├── Vision_and_Roadmap.md       # Long-term vision and phased milestone specification
 ├── main.py                     # Root development runner
 ├── alembic/                    # Alembic async migration environment
 │   ├── env.py                  # Async migration runner with psycopg3 & model inclusion filters
 │   ├── script.py.mako          # Migration template with pgvector support
-│   └── versions/               # Versioned migration revision scripts
+│   └── versions/               # Versioned migration revision scripts (through workflow_caller_thread)
 ├── app/
 │   ├── main.py                 # FastAPI application factory, lifespan, CORS, rate limiting & routes
 │   ├── core/                   # Infrastructure & singleton configurations
@@ -95,8 +102,9 @@ Base-Agent/
 │   │           ├── storage.py  # Admin-only raw Cloudflare R2 object storage operations
 │   │           ├── agents.py   # Agent Builder CRUD, clone & promotion endpoints
 │   │           ├── structured_schemas.py # JSON Schema registration & validation endpoints
-│   │           ├── workflows.py# Dynamic Workflow Engine CRUD, compilation & execution endpoints
-│   │           └── tools.py    # Dynamic Tool CRUD, test-execution & system tool listing
+│   │           ├── workflows.py# Dynamic Workflow Engine CRUD, controls, events & runs
+│   │           ├── tools.py    # Dynamic Tool CRUD, execution & built-in tool listing
+│   │           └── users.py    # User management CRUD & /users/me identity endpoint
 │   ├── models/                 # Database persistence models
 │   │   ├── base.py             # Declarative Base & UTC TimestampMixin
 │   │   ├── user.py             # User model (root user auto-seeded)
@@ -121,9 +129,10 @@ Base-Agent/
 │   │   ├── schema_service.py   # Structured JSON Schema validation and persistence
 │   │   ├── workflow_service.py # Multi-tenant workflow persistence, run lifecycle & execution
 │   │   ├── workflow/           # Declarative Workflow Engine & Graph Compiler
-│   │   │   ├── state.py        # WorkflowState, template interpolation & safe AST evaluator
+│   │   │   ├── state.py        # WorkflowState, template interpolation, AST & effective thread helpers
 │   │   │   ├── validator.py    # Topological validation (START/END connectivity, cycles)
 │   │   │   ├── compiler.py     # StateGraph compiler (JSON -> LangGraph StateGraph)
+│   │   │   ├── tracing.py      # Redacted workflow run trace events & execution hooks
 │   │   │   ├── middleware/     # Curated middleware pipeline (ModelRetry, ModelFallback)
 │   │   │   └── nodes/          # Node builders (chat, retrieve, conditional, code, human, tool)
 │   │   ├── tool_service.py     # Dynamic tool CRUD, secret masking & test execution
@@ -143,17 +152,36 @@ Base-Agent/
 │   │   └── r2_storage.py       # Cloudflare R2 / S3 object storage service
 │   └── tasks/                  # Taskiq asynchronous distributed worker tasks
 │       ├── __init__.py
-│       └── document_tasks.py   # process_document_task worker task
+│       ├── document_tasks.py   # process_document_task worker task
+│       └── workflow_tasks.py   # execute_workflow_task worker with lease & heartbeat
+├── frontend/                   # Next.js 16 App Router workspace (UI 0 complete)
+│   ├── Dockerfile              # Multi-stage Node 24 standalone production image
+│   ├── next.config.ts          # Standalone output & baseline HTTP security headers
+│   ├── openapi.snapshot.json   # Checked-in FastAPI OpenAPI snapshot for typegen
+│   ├── package.json            # Dependencies & scripts (dev, build, lint, typecheck, test, test:e2e)
+│   ├── scripts/
+│   │   └── generate-api.mjs    # OpenAPI TypeScript generator (live API or snapshot fallback)
+│   ├── src/
+│   │   ├── app/                # App Router pages (/, /agents, /settings/profile)
+│   │   ├── components/         # Shared UI providers, AppShell, StatusBadge
+│   │   ├── features/           # Domain modules (auth mock switcher, agents, settings) & Vitest specs
+│   │   └── lib/                # Env config, OpenAPI types, fetch client & TanStack Query hooks
+│   └── e2e/                    # Playwright Chromium E2E tests
 ├── scripts/
+│   ├── live_api_checkpoint.py  # Live API verification helper
+│   ├── reset_db_and_seed_root.py # Development DB reset & root seed script
 │   ├── test_rag_live.py             # Live RAG ingestion and hybrid search verification
 │   ├── test_deepseek_live.py        # Live DeepSeek multi-turn chat test
 │   ├── test_deepseek_stream_live.py # Live DeepSeek SSE streaming test
 │   ├── test_lightrag_live.py        # Live LightRAG + PGTableGraphStorage smoke test
 │   ├── test_taskiq_live.py          # Live Taskiq dispatch and PostgreSQL message storage
+│   ├── test_user_management_live.py # Live user CRUD and isolation verification
 │   ├── test_workflow_live.py        # Live Workflow Engine + Graph Compiler verification
 │   ├── test_multi_agent_structured_workflow.py # Live multi-agent advisory council workflow
 │   └── test_rag_research_tools_live.py # Live Modular RAG Research Tool Suite verification
-└── tests/                           # Offline and explicitly enabled database regression suites
+└── tests/
+    ├── offline/                # Fast offline contract, visibility, control & recovery suites
+    └── integration/            # Explicitly enabled PostgreSQL/pgvector suites (--run-integration)
 ```
 
 ---
@@ -185,6 +213,7 @@ Interactive Swagger UI is available at `http://localhost:8000/docs`.
 | `GET` | `/api/v1/documents/{id}` | Document details with retry count, chunk count, `thread_id`, status, and download URL |
 | `GET` | `/api/v1/documents/{id}/chunks` | Inspect granular token chunks, section headers, and metadata |
 | `POST` | `/api/v1/documents/{id}/reindex` | Re-index document from R2 with preset (purges chunks & graph entities) |
+| `POST` | `/api/v1/documents/{id}/retry` | Retry failed or stuck document indexing pipeline in background |
 | `GET` | `/api/v1/documents/{id}/download` | Stream binary from R2 with `?inline=true` browser preview support |
 | `DELETE` | `/api/v1/documents/{id}` | Cascade delete: R2 storage, PGVector embeddings, LightRAG graph & record |
 | `POST` | `/api/v1/documents/search` | Direct Hybrid Search (Dense HNSW + FTS GIN + RRF fusion) supporting 4 explicit scopes (`global_only`, `thread_only`, `thread_with_global`, `all_user`) and active thread ranking boost |
@@ -220,30 +249,37 @@ Interactive Swagger UI is available at `http://localhost:8000/docs`.
 | `PUT` | `/api/v1/workflows/{workflow_id}` | Updates workflow graph, re-validates topology, increments version |
 | `DELETE` | `/api/v1/workflows/{workflow_id}` | Cascades deletion of workflow and all execution run logs |
 | `POST` | `/api/v1/workflows/validate` | Dry-run topological validation of nodes and edges without saving |
-| `POST` | `/api/v1/workflows/{workflow_id}/run` | Compiles and executes workflow state graph with persistent checkpointing |
+| `POST` | `/api/v1/workflows/{workflow_id}/run` | Queues durable workflow execution run (`202 Accepted`) with immutable graph snapshot |
 | `GET` | `/api/v1/workflows/{workflow_id}/runs` | Lists historical runs and outcomes for a workflow |
 | `GET` | `/api/v1/workflows/runs/{run_id}` | Inspects status, execution traces, node history, and error logs |
-| `POST` | `/api/v1/workflows/runs/{run_id}/resume` | Resumes an INTERRUPTED workflow with human decision input |
+| `GET` | `/api/v1/workflows/runs/{run_id}/events` | Cursor-paginated ordered trace events (`after_sequence`, `limit`) |
+| `GET` | `/api/v1/workflows/runs/{run_id}/state` | Redacted runtime state variables, current node, pending approval, and supported controls |
+| `POST` | `/api/v1/workflows/runs/{run_id}/resume` | Queues continuation of an `INTERRUPTED` or `PAUSED` run with approval payload |
+| `POST` | `/api/v1/workflows/runs/{run_id}/pause` | Requests cooperative pause of a `RUNNING` workflow at next node boundary |
+| `POST` | `/api/v1/workflows/runs/{run_id}/cancel` | Requests cancellation (cancels inactive paused/interrupted runs immediately) |
+| `POST` | `/api/v1/workflows/{workflow_id}/nodes/{node_id}/knowledge` | Configures or overrides per-node RAG provider settings |
+| `POST` | `/api/v1/workflows/reconcile-stale` | Reconciles stale leased/stranded workflow runs (`admin` only) |
+| `POST` | `/api/v1/workflows/dispatches/retry` | Retries pending workflow dispatches and marks exhausted dispatches failed (`admin` only) |
 
 ### Dynamic Tool Builder (`/api/v1/tools`)
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/v1/tools` | Lists user's custom tools with pagination and search |
-| `POST` | `/api/v1/tools` | Creates a custom tool (`http`, `code`, or `database`) with encrypted config |
-| `GET` | `/api/v1/tools/system` | Lists built-in system tools (`calculator`, `datetime`, `modular_rag`) |
+| `POST` | `/api/v1/tools` | Creates a custom tool (`api`, `code`, or `database`) with encrypted config |
+| `GET` | `/api/v1/tools/built-in` | Lists built-in system tools (`calculator` & modular RAG research suite) |
 | `GET` | `/api/v1/tools/{tool_id}` | Retrieves tool definition and masked configuration |
 | `PUT` | `/api/v1/tools/{tool_id}` | Updates tool configuration, re-validates schemas, increments version |
 | `DELETE` | `/api/v1/tools/{tool_id}` | Deletes custom tool definition |
-| `POST` | `/api/v1/tools/{tool_id}/test` | Direct test execution of tool with runtime payload |
+| `POST` | `/api/v1/tools/{tool_id}/execute` | Direct test execution of tool with runtime `arguments` payload |
 
 ### User Management (`/api/v1/users`)
 | Method | Endpoint | Description |
 |---|---|---|
-| `POST` | `/api/v1/users` | Creates a new user record |
+| `POST` | `/api/v1/users` | Creates a new user record and auto-provisions default assistant |
 | `GET` | `/api/v1/users` | Lists users (admin only) |
-| `GET` | `/api/v1/users/me` | Retrieves profile of currently authenticated user |
+| `GET` | `/api/v1/users/me` | Retrieves profile and resource stats for currently authenticated user |
 | `GET` | `/api/v1/users/{user_id}` | Retrieves user profile by ID |
-| `PATCH` | `/api/v1/users/{user_id}` | Updates user profile or active status |
+| `PUT` | `/api/v1/users/{user_id}` | Updates user profile or active status |
 | `DELETE` | `/api/v1/users/{user_id}` | Cascades deletion of user, threads, documents, workflows, and tools |
 
 ### Object Storage Management (`/api/v1/storage` — Admin Only)
@@ -285,6 +321,7 @@ Eight node types execute today (verified by `GET /api/v1/workflows/capabilities`
 ### Prerequisites
 - Python 3.12+
 - [`uv`](https://github.com/astral-sh/uv) package manager
+- Node.js 24 LTS (`frontend/.nvmrc`, minimum `>=20.0.0`) & `npm` (`>=10.0.0`) for the web workspace
 - PostgreSQL with `vector` extension (e.g. [Neon](https://neon.tech))
 - OpenAI API key (for embeddings)
 - DeepSeek API key (for conversational agent & workflow models)
@@ -353,15 +390,43 @@ Interactive Swagger API documentation is available at `http://localhost:8000/doc
 ### Running the Distributed Background Worker (Taskiq)
 
 ```bash
-uv run taskiq worker app.core.taskiq:broker app.tasks.document_tasks
+uv run taskiq worker app.core.taskiq:broker app.tasks.document_tasks app.tasks.workflow_tasks
 ```
 
-*(Note: Dispatch failures fall back to in-process `BackgroundTasks`. A successful enqueue does not establish that a worker is running.)*
+*(Note: Dispatch failures for documents fall back to in-process `BackgroundTasks`, while workflow dispatches persist retryable `WorkflowDispatch` records that transition to `FAILED` upon exhaustion. A successful enqueue does not establish that a worker is running.)*
+
+### Frontend Setup & Development (`frontend/`)
+
+```bash
+cd frontend
+
+# Configure frontend environment (optional overrides for API URL & default mock identity)
+cp .env.example .env.local
+
+# Install npm dependencies
+npm install
+
+# Start Next.js development server on http://localhost:3000
+npm run dev
+```
+
+Frontend environment defaults (`frontend/.env.example`):
+- `NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api/v1`
+- `NEXT_PUBLIC_DEFAULT_USER_ID=ui-demo`
+- `NEXT_PUBLIC_DEFAULT_USER_ROLE=user`
+
+Regenerate TypeScript OpenAPI types after backend schema changes (fetches live `/api/v1/openapi.json` when available, or falls back to `frontend/openapi.snapshot.json`):
+
+```bash
+npm --prefix frontend run generate:api
+```
 
 ### Running with Docker Compose
 
+`docker-compose.yml` orchestrates three services (`api` on `:8000`, `worker`, and `frontend` on `:3000`) against your external PostgreSQL database configured in `.env`:
+
 ```bash
-# Build and run containers
+# Build and run all containers (api, worker, frontend)
 docker compose up --build
 
 # Run in background
@@ -375,18 +440,41 @@ docker compose logs -f
 
 ## 🧪 Testing & Verification
 
-### Running Automated Tests
+### Backend Automated Tests
 
 ```bash
 uv run pytest
 ```
 
-Offline result (service-backed tests are explicitly skipped):
+Latest verified offline run (`TEST_DATABASE_URL` unset; service-backed integration tests explicitly skipped):
 ```text
-129 passed, 81 skipped
+208 passed, 105 skipped, 2 warnings
 ```
 
-With `TEST_DATABASE_URL` set to a disposable PostgreSQL/pgvector database, `uv run pytest --run-integration` includes all service-backed tests. The PostgreSQL stabilization run on 2026-11-01 passed **204 tests** before subsequent type corrections and six additional regression tests. See the remediation report for verification scope and migration compatibility notes.
+With `TEST_DATABASE_URL` set to a disposable PostgreSQL/pgvector database, run:
+```bash
+uv run pytest --run-integration
+```
+to execute the full database migration, recovery, and persistence integration suites before applying new migrations to populated environments.
+
+### Frontend Checks, Unit Tests & E2E (`frontend/`)
+
+```bash
+cd frontend
+
+# Type-checking, lint, and Vitest component/unit tests
+npm run typecheck
+npm run lint
+npm run test
+
+# Production standalone build
+npm run build
+
+# End-to-end Playwright tests (Chromium; run `npx playwright install chromium` once)
+npm run test:e2e
+```
+
+Verified UI 0 suite results: `typecheck` (0 errors), `lint` (0 errors/warnings), `vitest` (`3` test files, `10` tests passed), Next.js `build` (`6/6` routes generated with `output: "standalone"`), and Playwright `test:e2e` (`2` Chromium tests passed).
 
 ### Running Live Interactive Verification Scripts
 
@@ -439,21 +527,24 @@ uv run python scripts/test_multi_agent_structured_workflow.py
   - [x] In-memory LRU configuration caching (`(agent_id, version)`)
   - [x] JSON Schema Draft 2020-12 registry (`structured_schemas` table and CRUD)
   - [x] Dynamic agent resolution in conversational chat endpoints
-- [x] **Phase 2: Workflow Engine & Graph Compiler**
-  - [x] PostgreSQL `workflows` and `workflow_runs` persistence models
-  - [x] Polymorphic `WorkflowNode` discriminated union for 10 node types
-  - [x] Topological graph validation (`validate_workflow_graph`)
+- [x] **Phase 2: Workflow Engine, Visibility & Recovery**
+  - [x] PostgreSQL `workflows`, `workflow_runs`, `workflow_run_events`, `workflow_run_continuations`, `workflow_dispatches`, and `workflow_tool_invocations` models
+  - [x] Polymorphic `WorkflowNode` discriminated union (`8` executable node types + `2` reserved)
+  - [x] Topological graph validation (`validate_workflow_graph`) and immutable graph snapshots per run
   - [x] `WorkflowCompiler` translating declarative JSON into LangGraph `StateGraph`
-  - [x] Safe template interpolation & AST condition evaluation
+  - [x] Safe template interpolation, AST condition evaluation & shared `resolve_effective_thread_id` (`has_caller_thread`)
   - [x] Curated Agent Middleware Pipeline (`ModelRetryMiddleware`, `ModelFallbackMiddleware`)
-  - [x] End-to-end multi-agent orchestration and structured JSON synthesis
+  - [x] Execution controls (`/pause`, `/cancel`, `/resume`, `/events`, `/state`), worker leases/heartbeats & dispatch-exhaustion terminal recovery
+  - [ ] Live PostgreSQL verification of `20261129_0001_workflow_caller_thread` backfill and worker recovery (`TEST_DATABASE_URL` gate)
 - [x] **Phase 3: Tool Builder & Knowledge Integration**
-  - [x] Custom HTTP/REST API tool builder with auth & response mapping
+  - [x] Custom HTTP/REST API tool builder with auth, response mapping & idempotent retry/uncertain write guards
   - [x] AST-sandboxed Python code execution tools with timeout & whitelist
   - [x] Read-only SQL database querying tools with parameterized inputs
   - [x] Symmetric Fernet encryption for tool secrets at rest & masked payloads in logs/APIs
   - [x] Dynamic per-node knowledge base attachment & modular RAG research suite (hybrid, graph, multi-query)
   - [x] Thread-scoped document upload, dual-layer retrieval scoping, and atomic cascade deletion
   - [x] MarkItDown parser enhancement with full PDF dependency support (`pdfminer.six`)
-- [ ] **Phase 4: Advanced Orchestration & Cross-Workflow Subgraphs**
-- [ ] **Phase 5: Visual Drag-and-Drop Frontend (Next.js 15 & React Flow)**
+- [ ] **Phase 4: Versioning Foundation & Advanced Orchestration (Pinned revisions & Cross-Workflow Subgraphs)**
+- [🚧] **Phase 5: Web Workspace Frontend (`frontend/`, Next.js 16 & React Flow)**
+  - [x] UI 0: Connected workspace shell, mock tenant switcher, OpenAPI client, `/agents` list & `/settings/profile`
+  - [ ] UI 1–UI 6: Agent editor, playground, knowledge library, workflow viewer & visual DAG canvas (see [FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md))
