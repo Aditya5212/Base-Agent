@@ -5,16 +5,27 @@ import Link from "next/link";
 import {
   AlertCircle,
   Bot,
+  Copy,
+  MessageSquare,
+  Plus,
   RefreshCw,
   Search,
   Sparkles,
+  Star,
+  Trash2,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { StatusBadge } from "@/components/layout/status-badge";
 import { useLiveAnnouncer } from "@/components/providers";
 import { useMockAuth } from "@/features/auth/mock-auth-context";
 import { ApiError } from "@/lib/api/client";
-import { useAgentsList, useCapabilities } from "@/lib/api/hooks";
+import {
+  useAgentsList,
+  useCapabilities,
+  useCloneAgent,
+  useDeleteAgent,
+  useSetDefaultAgent,
+} from "@/lib/api/hooks";
 
 const PAGE_SIZE = 20;
 
@@ -37,6 +48,10 @@ export function AgentsView() {
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [page, setPage] = useState(1);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [cloningAgentId, setCloningAgentId] = useState<string | null>(null);
+  const [cloneName, setCloneName] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -52,6 +67,51 @@ export function AgentsView() {
     search: debouncedSearch || undefined,
   });
   const capabilitiesQuery = useCapabilities();
+  const cloneMutation = useCloneAgent();
+  const setDefaultMutation = useSetDefaultAgent();
+  const deleteMutation = useDeleteAgent();
+
+  const handleCloneSubmit = async (agentId: string) => {
+    setActionError(null);
+    try {
+      const cloned = await cloneMutation.mutateAsync({
+        agentId,
+        payload: cloneName.trim() ? { name: cloneName.trim() } : {},
+      });
+      setCloningAgentId(null);
+      setCloneName("");
+      announce(`Cloned agent as ${cloned.name}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to clone agent.";
+      setActionError(msg);
+      announce(`Clone failed: ${msg}`);
+    }
+  };
+
+  const handleSetDefault = async (agentId: string, name: string) => {
+    setActionError(null);
+    try {
+      await setDefaultMutation.mutateAsync(agentId);
+      announce(`${name} is now the default agent.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to set default agent.";
+      setActionError(msg);
+      announce(`Set default failed: ${msg}`);
+    }
+  };
+
+  const handleConfirmDelete = async (agentId: string, name: string) => {
+    setActionError(null);
+    try {
+      await deleteMutation.mutateAsync(agentId);
+      setConfirmDeleteId(null);
+      announce(`Deleted agent ${name}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to delete agent.";
+      setActionError(msg);
+      announce(`Delete failed: ${msg}`);
+    }
+  };
 
   const handleRetry = async () => {
     const result = await agentsQuery.refetch();
@@ -76,18 +136,27 @@ export function AgentsView() {
       description="Inspect configured agents for the active development tenant."
       breadcrumbs={[{ label: "Workspace" }, { label: "Agents" }]}
       actions={
-        <button
-          type="button"
-          onClick={handleRetry}
-          disabled={agentsQuery.isFetching || !isReady}
-          className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 shadow-xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
-        >
-          <RefreshCw
-            className={`h-4 w-4 ${agentsQuery.isFetching ? "animate-spin" : ""}`}
-            aria-hidden="true"
-          />
-          <span>Refresh</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleRetry}
+            disabled={agentsQuery.isFetching || !isReady}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 shadow-xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+          >
+            <RefreshCw
+              className={`h-4 w-4 ${agentsQuery.isFetching ? "animate-spin" : ""}`}
+              aria-hidden="true"
+            />
+            <span>Refresh</span>
+          </button>
+          <Link
+            href="/agents/new"
+            className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white shadow-xs hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-2"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span>New agent</span>
+          </Link>
+        </div>
       }
     >
       <div className="space-y-4">
@@ -222,10 +291,17 @@ export function AgentsView() {
                   This workspace tenant has not provisioned any agents yet. You can provision the
                   demo user and default agent from Settings, or switch to another seeded tenant.
                 </p>
-                <div className="mt-4 flex justify-center gap-2">
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  <Link
+                    href="/agents/new"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-2"
+                  >
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                    <span>New agent</span>
+                  </Link>
                   <Link
                     href="/settings/profile"
-                    className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-2"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
                   >
                     <Sparkles className="h-4 w-4" aria-hidden="true" />
                     <span>Open Settings &amp; Profile</span>
@@ -234,6 +310,25 @@ export function AgentsView() {
               </>
             )}
           </section>
+        )}
+
+        {actionError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900"
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+              <span>{actionError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="rounded px-2 py-1 text-xs font-medium text-red-800 hover:bg-red-100"
+            >
+              Dismiss
+            </button>
+          </div>
         )}
 
         {/* Populated Agent Table */}
@@ -255,44 +350,188 @@ export function AgentsView() {
                     <th scope="col" className="px-4 py-3">
                       Updated
                     </th>
+                    <th scope="col" className="px-4 py-3 text-right">
+                      Actions
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 bg-white">
                   {items.map((agent) => {
                     const modelId = agent.config?.model?.model_id || "default";
+                    const isCloningThis = cloningAgentId === agent.id;
+                    const isDeletingThis = confirmDeleteId === agent.id;
+                    const isBusy =
+                      cloneMutation.isPending ||
+                      setDefaultMutation.isPending ||
+                      deleteMutation.isPending;
+
                     return (
-                      <tr key={agent.id} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-3.5 align-top">
-                          <div className="font-medium text-slate-900">{agent.name}</div>
-                          <p className="mt-0.5 line-clamp-2 max-w-xl text-xs text-slate-600">
-                            {agent.description || "No description provided."}
-                          </p>
-                          <p className="mt-1 font-mono text-[11px] text-slate-400">
-                            {agent.id}
-                          </p>
-                        </td>
-                        <td className="px-4 py-3.5 align-top">
-                          <span className="inline-block rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-800">
-                            {modelId}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3.5 align-top">
-                          <div className="flex flex-wrap gap-1.5">
-                            {agent.is_default && <StatusBadge tone="running" label="Default" icon="clock" />}
-                            {agent.is_published ? (
-                              <StatusBadge tone="success" label="Published" />
-                            ) : (
-                              <StatusBadge tone="neutral" label="Draft" />
-                            )}
-                            <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-600">
-                              v{agent.version}
+                      <React.Fragment key={agent.id}>
+                        <tr className="hover:bg-slate-50/70">
+                          <td className="px-4 py-3.5 align-top">
+                            <Link
+                              href={`/agents/${agent.id}`}
+                              className="font-medium text-slate-900 hover:text-indigo-700 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                            >
+                              {agent.name}
+                            </Link>
+                            <p className="mt-0.5 line-clamp-2 max-w-xl text-xs text-slate-600">
+                              {agent.description || "No description provided."}
+                            </p>
+                            <p className="mt-1 font-mono text-[11px] text-slate-400">
+                              {agent.id}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3.5 align-top">
+                            <span className="inline-block rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-800">
+                              {modelId}
                             </span>
-                          </div>
-                        </td>
-                        <td className="whitespace-nowrap px-4 py-3.5 align-top font-mono text-xs text-slate-600">
-                          {formatTimestamp(agent.updated_at)}
-                        </td>
-                      </tr>
+                          </td>
+                          <td className="px-4 py-3.5 align-top">
+                            <div className="flex flex-wrap gap-1.5">
+                              {agent.is_default && <StatusBadge tone="running" label="Default" icon="clock" />}
+                              {agent.is_published ? (
+                                <StatusBadge tone="success" label="Published" />
+                              ) : (
+                                <StatusBadge tone="neutral" label="Draft" />
+                              )}
+                              <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-600">
+                                v{agent.version}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3.5 align-top font-mono text-xs text-slate-600">
+                            {formatTimestamp(agent.updated_at)}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3.5 text-right align-top">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              <Link
+                                href={`/agents/${agent.id}/playground`}
+                                className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                              >
+                                <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Test agent</span>
+                              </Link>
+                              <Link
+                                href={`/agents/${agent.id}`}
+                                className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                              >
+                                Edit
+                              </Link>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setConfirmDeleteId(null);
+                                  setCloningAgentId(isCloningThis ? null : agent.id);
+                                  setCloneName(`${agent.name} (Copy)`);
+                                }}
+                                aria-label={`Clone ${agent.name}`}
+                                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                              >
+                                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Clone</span>
+                              </button>
+                              {!agent.is_default && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleSetDefault(agent.id, agent.name)}
+                                  aria-label={`Set ${agent.name} as default`}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                                >
+                                  <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>Set default</span>
+                                </button>
+                              )}
+                              {!agent.is_default && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => {
+                                    setCloningAgentId(null);
+                                    setConfirmDeleteId(isDeletingThis ? null : agent.id);
+                                  }}
+                                  aria-label={`Delete ${agent.name}`}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>Delete</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+
+                        {isCloningThis && (
+                          <tr className="bg-slate-50">
+                            <td colSpan={5} className="px-4 py-3">
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  void handleCloneSubmit(agent.id);
+                                }}
+                                className="flex flex-wrap items-center justify-end gap-2"
+                              >
+                                <label
+                                  htmlFor={`clone-name-${agent.id}`}
+                                  className="text-xs font-medium text-slate-700"
+                                >
+                                  Clone name:
+                                </label>
+                                <input
+                                  id={`clone-name-${agent.id}`}
+                                  type="text"
+                                  value={cloneName}
+                                  onChange={(e) => setCloneName(e.target.value)}
+                                  className="w-64 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={isBusy}
+                                  className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                                >
+                                  {cloneMutation.isPending ? "Cloning..." : "Confirm clone"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setCloningAgentId(null)}
+                                  className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                                >
+                                  Cancel
+                                </button>
+                              </form>
+                            </td>
+                          </tr>
+                        )}
+
+                        {isDeletingThis && (
+                          <tr className="bg-red-50">
+                            <td colSpan={5} className="px-4 py-3">
+                              <div className="flex flex-wrap items-center justify-end gap-2 text-xs text-red-900">
+                                <span>
+                                  Permanently delete <strong className="font-semibold">{agent.name}</strong>?
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleConfirmDelete(agent.id, agent.name)}
+                                  className="rounded bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                                >
+                                  {deleteMutation.isPending ? "Deleting..." : "Confirm delete"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
                     );
                   })}
                 </tbody>

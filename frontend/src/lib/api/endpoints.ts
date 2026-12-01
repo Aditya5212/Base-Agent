@@ -1,9 +1,17 @@
 import { ApiError, apiFetch } from "./client";
 import type {
+  AgentCloneRequest,
+  AgentCreate,
   AgentListResponse,
+  AgentResponse,
+  AgentUpdate,
+  ChatRequest,
+  ChatResponse,
+  DeleteThreadResponse,
   HealthResponse,
   MockIdentity,
   PingResponse,
+  ThreadHistoryResponse,
   UserCreate,
   UserResponse,
   WorkflowCapabilities,
@@ -71,5 +79,100 @@ export async function fetchAgents(
       page_size: params.pageSize ?? 20,
       search: params.search?.trim() || undefined,
     },
+  });
+}
+
+export async function fetchAgent(
+  identity: MockIdentity,
+  agentId: string,
+): Promise<AgentResponse> {
+  return apiFetch<AgentResponse>(`/agents/${encodeURIComponent(agentId)}`, {
+    identity,
+    method: "GET",
+  });
+}
+
+export async function createAgent(
+  identity: MockIdentity,
+  payload: AgentCreate,
+): Promise<AgentResponse> {
+  return apiFetch<AgentResponse>("/agents", {
+    identity,
+    method: "POST",
+    json: payload,
+  });
+}
+
+export async function updateAgent(
+  identity: MockIdentity,
+  agentId: string,
+  payload: AgentUpdate,
+): Promise<AgentResponse> {
+  return apiFetch<AgentResponse>(`/agents/${encodeURIComponent(agentId)}`, {
+    identity,
+    method: "PUT",
+    json: payload,
+  });
+}
+
+export async function deleteAgent(identity: MockIdentity, agentId: string): Promise<void> {
+  return apiFetch<void>(`/agents/${encodeURIComponent(agentId)}`, {
+    identity,
+    method: "DELETE",
+  });
+}
+
+export async function cloneAgent(
+  identity: MockIdentity,
+  agentId: string,
+  payload: AgentCloneRequest = {},
+): Promise<AgentResponse> {
+  return apiFetch<AgentResponse>(`/agents/${encodeURIComponent(agentId)}/clone`, {
+    identity,
+    method: "POST",
+    json: payload,
+  });
+}
+
+export async function setDefaultAgent(
+  identity: MockIdentity,
+  agentId: string,
+): Promise<AgentResponse> {
+  return apiFetch<AgentResponse>(`/agents/${encodeURIComponent(agentId)}/set-default`, {
+    identity,
+    method: "POST",
+  });
+}
+
+export async function sendChatMessage(
+  identity: MockIdentity,
+  payload: ChatRequest,
+  signal?: AbortSignal,
+): Promise<ChatResponse> {
+  return apiFetch<ChatResponse>("/chat", {
+    identity,
+    method: "POST",
+    json: payload,
+    signal,
+  });
+}
+
+export async function fetchThreadHistory(
+  identity: MockIdentity,
+  threadId: string,
+): Promise<ThreadHistoryResponse> {
+  return apiFetch<ThreadHistoryResponse>(`/chat/${encodeURIComponent(threadId)}/history`, {
+    identity,
+    method: "GET",
+  });
+}
+
+export async function deleteThread(
+  identity: MockIdentity,
+  threadId: string,
+): Promise<DeleteThreadResponse> {
+  return apiFetch<DeleteThreadResponse>(`/chat/${encodeURIComponent(threadId)}`, {
+    identity,
+    method: "DELETE",
   });
 }

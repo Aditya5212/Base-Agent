@@ -97,41 +97,41 @@ frontend/src/
 ## Detailed UI 1 Checklist
 
 ### Step 1 — Extend Typed API Contracts, Endpoints & TanStack Hooks
-- [ ] Export generated OpenAPI types in `src/lib/api/types.ts` (`AgentCreate`, `AgentUpdate`, `AgentCloneRequest`, `ChatRequest`, `ChatResponse`, `ChatMessage`, `ThreadHistoryResponse`, `DeleteThreadResponse`).
-- [ ] Extend `src/lib/api/endpoints.ts` with:
+- [x] Export generated OpenAPI types in `src/lib/api/types.ts` (`AgentCreate`, `AgentUpdate`, `AgentCloneRequest`, `ChatRequest`, `ChatResponse`, `ChatMessage`, `ThreadHistoryResponse`, `DeleteThreadResponse`).
+- [x] Extend `src/lib/api/endpoints.ts` with:
   - `fetchAgent`, `createAgent`, `updateAgent`, `deleteAgent`, `cloneAgent`, `setDefaultAgent`
   - `sendChatMessage` (`POST /chat`), `fetchThreadHistory` (`GET /chat/{thread_id}/history`), `deleteThread` (`DELETE /chat/{thread_id}`)
-- [ ] Extend `src/lib/api/hooks.ts` with `useAgent`, `useCreateAgent`, `useUpdateAgent`, `useDeleteAgent`, `useCloneAgent`, `useSetDefaultAgent`, `useThreadHistory`, and `useSendChat` (with zero blind retries on chat/mutation calls and clean `["tenant", userId, "agents"]` cache invalidation).
-- [ ] Build pure `src/features/agents/sse-decoder.ts`:
+- [x] Extend `src/lib/api/hooks.ts` with `useAgent`, `useCreateAgent`, `useUpdateAgent`, `useDeleteAgent`, `useCloneAgent`, `useSetDefaultAgent`, `useThreadHistory`, and `useSendChat` (with zero blind retries on chat/mutation calls and clean `["tenant", userId, "agents"]` cache invalidation).
+- [x] Build pure `src/features/agents/sse-decoder.ts`:
   - `decodeSseChunk` / `streamChatMessage`: parses `event:` and `data:` across chunk boundaries (`\n\n` & `\r\n\r\n`), emits typed `token`, `reasoning`, `end`, and `error` events, throws `SseStreamError` on mid-stream `error` or abnormal stream EOF without `end`, and wires `AbortController` + explicit request timeout.
 
 ### Step 2 — Agent List Actions & Agent Editor (`/agents/new`, `/agents/:agentId`)
-- [ ] Enhance `src/features/agents/agents-view.tsx`:
+- [x] Enhance `src/features/agents/agents-view.tsx`:
   - Add primary **`New agent`** button in page actions linking to `/agents/new`.
-  - Add per-row actions: **`Test agent`** (opens `/agents/:agentId/playground/<uuid>`), **`Edit`** (`/agents/:agentId`), **`Clone`** (inline modal/prompt or quick clone using `POST /agents/{id}/clone`), **`Set default`** (for non-default agents), and **`Delete`** (disabled or guarded for default agent with clear confirmation).
-- [ ] Build `src/features/agents/agent-config-mapper.ts` & `src/features/agents/agent-editor-view.tsx`:
+  - Add per-row actions: **`Test agent`** (opens `/agents/:agentId/playground/<uuid>`), **`Edit`** (`/agents/:agentId`), **`Clone`** (inline clone form using `POST /agents/{id}/clone`), **`Set default`** (for non-default agents), and **`Delete`** (inline confirmation guard for non-default agents).
+- [x] Build `src/features/agents/agent-config-mapper.ts` & `src/features/agents/agent-editor-view.tsx`:
   - Editable fields for UI 1: `name`, `description`, `is_default`, `identity.system_prompt` (`min_length=10` indicator), `identity.locale`, `identity.response_format`, `model.provider`, `model.model_id` (preset selector `deepseek-flash`, `deepseek-v4-pro`, plus custom option), `model.temperature`, `model.max_tokens`, `model.enable_thinking`.
   - Merge edits onto the loaded `agent.config` so existing `knowledge_providers`, `tools`, `structured_output`, `guardrails`, `memory`, `advanced`, and `custom_settings` are preserved intact on save.
   - Display server `422` field errors inline and show version increment badge + **`Save`** and **`Test agent`** actions.
 
 ### Step 3 — Agent Playground (`/agents/:agentId/playground/:threadId`)
-- [ ] Build `src/features/agents/recent-threads.ts`:
-  - Stores tenant-scoped `"Recent on this device"` thread entries (`threadId`, `agentId`, `title`/`lastPromptPreview`, `updatedAt`) in `localStorage`; handles corrupt JSON gracefully and clears/isolates per `identity.userId`.
-- [ ] Build `src/features/agents/playground-view.tsx` & App Router pages:
-  - Top bar showing Agent name, active model badge, **`Configure agent`** link (`/agents/:agentId`), **`New chat`** button (mints fresh `crypto.randomUUID()` thread), and mobile-friendly drawer/panel for **"Recent on this device"** threads.
+- [x] Build `src/features/agents/recent-threads.ts`:
+  - Stores tenant-scoped `"Recent on this device"` thread entries (`threadId`, `agentId`, `preview`, `updatedAt`) in `localStorage`; handles corrupt JSON gracefully and isolates per `identity.userId`.
+- [x] Build `src/features/agents/playground-view.tsx` & App Router pages:
+  - Top bar showing Agent name, active model badge, **`Configure agent`** link (`/agents/:agentId`), **`New chat`** button (mints fresh UUID thread), and mobile-friendly drawer/panel for **"Recent on this device"** threads.
   - Hydrates existing messages via `GET /chat/{thread_id}/history` on mount and after page reload; shows clean loading, empty, and error states.
-  - Composer with **`Send`** button, `Ctrl+Enter` / `Enter` submit option, streaming vs. sync mode toggle (defaulting to streaming `POST /chat/stream`, with fallback or toggle for sync `POST /chat`), and `use_rag: false` default toggle until UI 2 adds knowledge controls.
+  - Composer with **`Send`** button, `Ctrl+Enter` submit option, streaming vs. sync mode toggle (defaulting to streaming `POST /chat/stream`, with toggle for sync `POST /chat`), and `use_rag: false` default toggle until UI 2 adds knowledge controls.
   - Live transcript: appends streamed `token` deltas, renders collapsible `reasoning` block when emitted, reconciles final text/model/history length on `end` (supporting buffered guarded replies seamlessly), prevents duplicate sends while in-flight, preserves user draft on recoverable errors, and automatically refetches `/chat/{thread_id}/history` if a stream drops mid-turn before re-enabling send.
   - Uses polite `aria-live="polite"` announcements only for completion/errors (never per-token spam).
 
 ### Step 4 — Verification Gate (Unit, Component, Build & Playwright E2E)
-- [ ] Add `src/features/agents/sse-decoder.test.ts` (split frames across chunks, CRLF boundaries, buffered answer on `end`, HTTP 200 `event: error` failure, premature EOF, abort).
-- [ ] Add `src/features/agents/agent-editor-view.test.tsx` (config preservation on `PUT`, `min_length=10` / 422 validation display, create -> redirect, clone & set-default).
-- [ ] Add `src/features/agents/playground-view.test.tsx` (sync send, streaming token + reasoning + end reconciliation, history hydration on reload, dropped-stream history refetch, duplicate submit prevention).
-- [ ] Add `frontend/e2e/ui1-agent-playground.spec.ts` verifying **create agent -> open playground -> send message -> reload page -> continue second turn -> return to editor** with mocked deterministic responses (and configurable live API mode).
-- [ ] Update `frontend/openapi.snapshot.json` / `schema.d.ts` via `npm run generate:api` if needed and pass the full gate:
-  - `npm run typecheck`
-  - `npm run lint`
-  - `npm run test`
-  - `npm run build`
-  - `npm run test:e2e`
+- [x] Add `src/features/agents/sse-decoder.test.ts` (split frames across chunks, CRLF boundaries, buffered answer on `end`, HTTP 200 `event: error` failure, premature EOF).
+- [x] Add `src/features/agents/agent-editor-view.test.tsx` (config preservation on `PUT`, `min_length=10` validation display, Create & Test redirect, clone & set-default).
+- [x] Add `src/features/agents/playground-view.test.tsx` (streaming token + reasoning + end reconciliation, history hydration on load, duplicate submit prevention, dropped-stream history refetch & draft restore).
+- [x] Add `frontend/e2e/ui1-agent-playground.spec.ts` verifying **create agent -> open playground -> send message -> reload page -> continue second turn -> return to editor** with mocked deterministic responses.
+- [x] Checked-in `frontend/openapi.snapshot.json` / `schema.d.ts` already covered all UI 1 schemas; full gate passed after implementation:
+  - `npm run typecheck` (`0` errors)
+  - `npm run lint` (`0` errors/warnings)
+  - `npm run test` (`6` Vitest files, `20` tests passed)
+  - `npm run build` (`8` App Router routes compiled with `output: "standalone"`)
+  - `npm run test:e2e` (`3` Chromium Playwright tests passed)

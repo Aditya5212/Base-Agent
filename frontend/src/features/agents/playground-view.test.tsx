@@ -1,0 +1,371 @@
+/**
+ * playground-view.test.tsx
+ * Component tests for Agent Playground sync & SSE chat turns, reload hydration,
+ * dropped-stream history recovery, and duplicate submit prevention.
+ */
+
+import React from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+
+import { MockAuthProvider } from "@/features/auth/mock-auth-context";
+
+import { PlaygroundView } from "./playground-view";
+
+const pushMock = vi.fn();
+
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/agents/agent-1/playground/thread-1",
+  useRouter: () => ({
+    push: pushMock,
+    replace: pushMock,
+  }),
+}));
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function renderPlayground(agentId = "agent-1", threadId = "thread-1") {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MockAuthProvider>
+        <PlaygroundView agentId={agentId} threadId={threadId} />
+      </MockAuthProvider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("PlaygroundView", () => {
+  it("hydrates history on load and supports streaming SSE responses with reasoning", async () => {
+    const messages = [
+      { role: "human", content: "Earlier prompt" },
+      { role: "ai", content: "Earlier persisted answer" },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/ping")) return jsonResponse({ status: "pong" });
+      if (url.endsWith("/health")) {
+        return jsonResponse({
+          status: "healthy",
+          environment: "test",
+          version: "0.1.0",
+          database: { connected: true, details: null },
+        });
+      }
+      if (url.endsWith("/agents/agent-1")) {
+        return jsonResponse({
+          id: "agent-1",
+          user_id: "ui-demo",
+          name: "Support Bot",
+          description: "Support test agent",
+          config: { model: { model_id: "deepseek-flash" } },
+          is_default: true,
+          is_published: false,
+          version: 1,
+          created_at: "2026-12-01T10:00:00Z",
+          updated_at: "2026-12-01T10:00:00Z",
+        });
+      }
+      if (url.endsWith("/chat/thread-1/history")) {
+        return jsonResponse({
+          thread_id: "thread-1",
+          total_messages: messages.length,
+          messages: [...messages],
+        });
+      }
+      if (url.endsWith("/chat/stream") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { message: string };
+        messages.push({ role: "human", content: body.message });
+        messages.push({ role: "ai", content: "Support desk: Hello!" });
+
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: reasoning\ndata: {"type":"reasoning","delta":"Checking policy"}\n\n',
+              ),
+            );
+            controller.enqueue(
+              encoder.encode(
+                'event: end\ndata: {"type":"end","thread_id":"thread-1","user_id":"ui-demo","response":"Support desk: Hello!","model":"deepseek-flash","history_length":4}\n\n',
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const user = userEvent.setup();
+    renderPlayground();
+
+    expect(await screen.findByText("Earlier persisted answer")).toBeInTheDocument();
+
+    const input = screen.getByLabelText("Message to agent");
+    await user.type(input, "Say hello");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(await screen.findByText("Support desk: Hello!")).toBeInTheDocument();
+  });
+
+  it("renders Markdown tables, KaTeX math equations, and opens inline Configure Agent side panel", async () => {
+    const messages = [
+      { role: "human", content: "Explain null space" },
+      { role: "ai", content: "" },
+      { role: "tool", content: "No relevant documents found" },
+      {
+        role: "ai",
+        content:
+          "## Null Space\n\nFor matrix $A$, the null space satisfies:\n\n$$Ax = 0$$\n\n| Space | Rule |\n| --- | --- |\n| Null | Ax=0 |",
+      },
+    ];
+
+    let putBody: Record<string, unknown> | null = null;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/ping")) return jsonResponse({ status: "pong" });
+      if (url.endsWith("/health")) {
+        return jsonResponse({
+          status: "healthy",
+          environment: "test",
+          version: "0.1.0",
+          database: { connected: true, details: null },
+        });
+      }
+      if (url.endsWith("/agents/agent-1") && init?.method === "PUT") {
+        putBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return jsonResponse({
+          id: "agent-1",
+          user_id: "ui-demo",
+          name: "Linear Algebra Tutor",
+          description: null,
+          config: putBody.config,
+          is_default: true,
+          is_published: false,
+          version: 2,
+          created_at: "2026-12-01T10:00:00Z",
+          updated_at: "2026-12-01T10:05:00Z",
+        });
+      }
+      if (url.endsWith("/agents/agent-1")) {
+        return jsonResponse({
+          id: "agent-1",
+          user_id: "ui-demo",
+          name: "Support Bot",
+          description: null,
+          config: {
+            identity: {
+              system_prompt: "You are a helpful math tutor.",
+              locale: "English",
+              response_format: "markdown",
+            },
+            model: { model_id: "deepseek-flash", provider: "deepseek", temperature: 0.7, max_tokens: 4096 },
+            tools: [{ tool_id: "calculator", enabled: true }],
+          },
+          is_default: true,
+          is_published: false,
+          version: 1,
+          created_at: "2026-12-01T10:00:00Z",
+          updated_at: "2026-12-01T10:00:00Z",
+        });
+      }
+      if (url.endsWith("/chat/thread-math/history")) {
+        return jsonResponse({
+          thread_id: "thread-math",
+          total_messages: messages.length,
+          messages,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const user = userEvent.setup();
+    const { container } = renderPlayground("agent-1", "thread-math");
+
+    expect(await screen.findByRole("heading", { name: "Null Space" })).toBeInTheDocument();
+    expect(screen.getByRole("table")).toBeInTheDocument();
+    expect(container.querySelector(".katex")).not.toBeNull();
+    expect(screen.getByText("Tool output")).toBeInTheDocument();
+
+    // Open Configure Agent left side panel without leaving Playground
+    await user.click(screen.getByRole("button", { name: "Configure agent" }));
+    const nameInput = await screen.findByLabelText("Name");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Linear Algebra Tutor");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(putBody).not.toBeNull());
+    expect((putBody!.config as Record<string, unknown>).tools).toEqual([
+      { tool_id: "calculator", enabled: true },
+    ]);
+  });
+
+  it("prevents duplicate submissions while a synchronous turn is in flight", async () => {
+    let chatPostCount = 0;
+    let resolveChat!: (res: Response) => void;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith("/ping")) return Promise.resolve(jsonResponse({ status: "pong" }));
+      if (url.endsWith("/health")) {
+        return Promise.resolve(
+          jsonResponse({
+            status: "healthy",
+            environment: "test",
+            version: "0.1.0",
+            database: { connected: true, details: null },
+          }),
+        );
+      }
+      if (url.endsWith("/agents/agent-1")) {
+        return Promise.resolve(
+          jsonResponse({
+            id: "agent-1",
+            user_id: "ui-demo",
+            name: "Support Bot",
+            description: null,
+            config: { model: { model_id: "deepseek-flash" } },
+            is_default: true,
+            is_published: false,
+            version: 1,
+            created_at: "2026-12-01T10:00:00Z",
+            updated_at: "2026-12-01T10:00:00Z",
+          }),
+        );
+      }
+      if (url.endsWith("/chat/thread-2/history")) {
+        return Promise.resolve(
+          jsonResponse({ thread_id: "thread-2", total_messages: 0, messages: [] }),
+        );
+      }
+      if (url.endsWith("/chat") && init?.method === "POST") {
+        chatPostCount += 1;
+        return new Promise<Response>((resolve) => {
+          resolveChat = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const user = userEvent.setup();
+    renderPlayground("agent-1", "thread-2");
+
+    await screen.findByText(/Start a conversation/i);
+    await user.selectOptions(screen.getByLabelText("Response mode"), "sync");
+
+    const input = screen.getByLabelText("Message to agent");
+    await user.type(input, "Ping once");
+
+    const sendButton = screen.getByRole("button", { name: "Send" });
+    await user.click(sendButton);
+    await user.click(sendButton);
+
+    expect(chatPostCount).toBe(1);
+
+    resolveChat(
+      jsonResponse({
+        thread_id: "thread-2",
+        user_id: "ui-demo",
+        agent_id: "agent-1",
+        response: "Pong",
+        model: "deepseek-flash",
+        history_length: 2,
+      }),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled(),
+    );
+  });
+
+  it("refetches history and restores draft when a stream interrupts mid-turn", async () => {
+    let historyFetches = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/ping")) return jsonResponse({ status: "pong" });
+      if (url.endsWith("/health")) {
+        return jsonResponse({
+          status: "healthy",
+          environment: "test",
+          version: "0.1.0",
+          database: { connected: true, details: null },
+        });
+      }
+      if (url.endsWith("/agents/agent-1")) {
+        return jsonResponse({
+          id: "agent-1",
+          user_id: "ui-demo",
+          name: "Support Bot",
+          description: null,
+          config: { model: { model_id: "deepseek-flash" } },
+          is_default: true,
+          is_published: false,
+          version: 1,
+          created_at: "2026-12-01T10:00:00Z",
+          updated_at: "2026-12-01T10:00:00Z",
+        });
+      }
+      if (url.endsWith("/chat/thread-drop/history")) {
+        historyFetches += 1;
+        return jsonResponse({
+          thread_id: "thread-drop",
+          total_messages: historyFetches > 1 ? 1 : 0,
+          messages:
+            historyFetches > 1
+              ? [{ role: "human", content: "Saved before drop" }]
+              : [],
+        });
+      }
+      if (url.endsWith("/chat/stream") && init?.method === "POST") {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: error\ndata: {"type":"error","error":"Stream dropped mid-turn"}\n\n',
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const user = userEvent.setup();
+    renderPlayground("agent-1", "thread-drop");
+
+    await screen.findByText(/Start a conversation/i);
+    const input = screen.getByLabelText("Message to agent");
+    await user.type(input, "Saved before drop");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(
+      await screen.findByText(/Stream dropped mid-turn/i),
+    ).toBeInTheDocument();
+    expect(historyFetches).toBeGreaterThanOrEqual(2);
+    expect(screen.getByLabelText("Message to agent")).toHaveValue("Saved before drop");
+  });
+});

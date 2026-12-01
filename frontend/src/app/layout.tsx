@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { IBM_Plex_Mono, Inter } from "next/font/google";
 import { Providers } from "@/components/providers";
+import "katex/dist/katex.min.css";
 import "./globals.css";
 
 const inter = Inter({

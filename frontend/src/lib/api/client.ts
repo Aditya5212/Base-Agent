@@ -136,7 +136,10 @@ export function buildApiUrl(
   return url.toString();
 }
 
-export async function apiFetch<T>(path: string, options: ApiFetchOptions): Promise<T> {
+function buildPreparedRequest(path: string, options: ApiFetchOptions): {
+  url: string;
+  init: RequestInit;
+} {
   const { identity, json, body, baseUrl, query, headers: customHeaders, ...init } = options;
   const url = buildApiUrl(path, query, baseUrl);
   const headers = new Headers(customHeaders);
@@ -159,27 +162,20 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions): Promi
     headers.delete("Content-Type");
   }
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
+  return {
+    url,
+    init: {
       ...init,
       headers,
       body: resolvedBody,
-    });
-  } catch (err) {
-    const errMessage = err instanceof Error ? err.message : "Network connection failed";
-    throw new ApiError({
-      message: `API unreachable: ${errMessage}`,
-      status: 0,
-      kind: "network",
-      payload: err,
-    });
-  }
+    },
+  };
+}
 
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
+async function readResponsePayload(response: Response): Promise<{
+  payload: unknown;
+  fallbackText: string;
+}> {
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   let payload: unknown = null;
   let fallbackText = response.statusText || "";
@@ -201,6 +197,62 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions): Promi
       payload = null;
     }
   }
+
+  return { payload, fallbackText };
+}
+
+async function performFetch(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw err;
+    }
+    const errMessage = err instanceof Error ? err.message : "Network connection failed";
+    throw new ApiError({
+      message: `API unreachable: ${errMessage}`,
+      status: 0,
+      kind: "network",
+      payload: err,
+    });
+  }
+}
+
+export async function apiStreamFetch(path: string, options: ApiFetchOptions): Promise<Response> {
+  const headers = new Headers(options.headers);
+  if (!headers.has("Accept")) {
+    headers.set("Accept", "text/event-stream");
+  }
+  const { url, init } = buildPreparedRequest(path, {
+    ...options,
+    headers,
+  });
+
+  const response = await performFetch(url, init);
+  if (!response.ok) {
+    const { payload, fallbackText } = await readResponsePayload(response);
+    const parsed = parseFastApiErrors(response.status, payload, fallbackText);
+    throw new ApiError({
+      message: parsed.message,
+      status: response.status,
+      kind: classifyStatus(response.status),
+      validationErrors: parsed.validationErrors,
+      payload,
+    });
+  }
+
+  return response;
+}
+
+export async function apiFetch<T>(path: string, options: ApiFetchOptions): Promise<T> {
+  const { url, init } = buildPreparedRequest(path, options);
+  const response = await performFetch(url, init);
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  const { payload, fallbackText } = await readResponsePayload(response);
 
   if (!response.ok) {
     const parsed = parseFastApiErrors(response.status, payload, fallbackText);
