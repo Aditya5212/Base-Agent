@@ -4,7 +4,7 @@ This document serves as the comprehensive architectural specification for **Base
 
 ## Verified execution scope — 2026-11-29 (updated from 2026-11-01)
 
-The current supported capabilities are exposed by `GET /api/v1/workflows/capabilities`. See [audit remediation status](AUDIT_REMEDIATION_2026-11-01.md) and [Nov 18 project audit](PROJECT_AUDIT_2026-11-18.md) for implementation, verification, migration requirements, and remaining work, and [frontend setup & milestones](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md) for the UI roadmap (UI 0 complete; UI 1–UI 6 planned).
+The current supported capabilities are exposed by `GET /api/v1/workflows/capabilities`. See [audit remediation status](AUDIT_REMEDIATION_2026-11-01.md) and [Nov 18 project audit](PROJECT_AUDIT_2026-11-18.md) for implementation, verification, migration requirements, and remaining work, and [frontend setup & milestones](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md) for the UI roadmap (UI 0–UI 2 complete; UI 3–UI 6 planned).
 
 - Eight node types execute today. `parallel`, `subgraph`, static fan-out, and JSONPath routing are rejected before saving/running; their schemas reserve future features.
 - Runs use internal `workflow:` checkpoint identities, immutable graph snapshots, worker leases/heartbeats, ordered redacted trace events (`/events`, `/state`), and cooperative pause/cancel/resume controls. Approval payloads are persisted (`workflow_run_continuations`); deadlines are checked on resume. Legacy paused runs without snapshots must be restarted.
@@ -154,24 +154,24 @@ Base-Agent/
 │       ├── __init__.py
 │       ├── document_tasks.py   # process_document_task worker task
 │       └── workflow_tasks.py   # execute_workflow_task worker with lease & heartbeat
-├── frontend/                   # Next.js 16 App Router workspace (UI 0 complete)
+├── frontend/                   # Next.js 16 App Router workspace (UI 0–UI 2 complete)
 │   ├── Dockerfile              # Multi-stage Node 24 standalone runtime (UID 1001 nextjs)
 │   ├── .env.example            # NEXT_PUBLIC_API_BASE_URL & default mock identity vars
 │   ├── .nvmrc                  # Pinned Node 24 LTS version
 │   ├── next.config.ts          # Standalone output & baseline security headers
 │   ├── openapi.snapshot.json   # Checked-in FastAPI OpenAPI snapshot
 │   ├── package.json            # npm scripts (dev, build, lint, typecheck, test, test:e2e, generate:api)
+│   ├── plans/                  # Phase-by-phase frontend plans & completion checklists
 │   ├── vitest.config.mts       # Vitest + jsdom configuration
 │   ├── playwright.config.ts    # Playwright Chromium E2E configuration
 │   ├── scripts/
 │   │   └── generate-api.mjs    # OpenAPI TypeScript generator (live API or snapshot fallback)
 │   ├── src/
-│   │   ├── app/                # App Router pages (/, /agents, /settings/profile)
-│   │   ├── components/         # Shared Providers, AppShell & StatusBadge
-│   │   ├── features/           # Auth mock switcher, AgentsView, ProfileView & Vitest specs
-│   │   └── lib/                # Env config, OpenAPI types, fetch client & TanStack Query hooks
-│   └── e2e/
-│       └── ui0-workspace.spec.ts # Browser E2E tests (keyboard nav, refresh, tenant isolation)
+│   │   ├── app/                # App Router pages (/, /agents/*, /knowledge/*, /settings/profile)
+│   │   ├── components/         # Shared Providers, collapsible icon-rail AppShell & StatusBadge
+│   │   ├── features/           # Domain modules (auth, agents/playground, knowledge, settings) & specs
+│   │   └── lib/                # Env config, OpenAPI types, JSON/SSE/blob client & TanStack Query hooks
+│   └── e2e/                    # Playwright Chromium E2E suites (ui0, ui1, ui2)
 ├── scripts/
 │   ├── live_api_checkpoint.py       # Live API verification helper
 │   ├── reset_db_and_seed_root.py    # Development DB reset & root seed script
@@ -793,31 +793,34 @@ Located in [`app/services/tool_registry.py`](app/services/tool_registry.py):
 
 ---
 
-## 17. Web Workspace Frontend (`frontend/`, UI 0 Complete)
+## 17. Web Workspace Frontend (`frontend/`, UI 0–UI 2 Complete)
 
-Base Agent includes a standalone Next.js 16 App Router workspace in [`frontend/`](frontend/) implementing **UI 0 · Connected Workspace** per [FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md):
+Base Agent includes a standalone Next.js 16 App Router workspace in [`frontend/`](frontend/) implementing **UI 0 · Connected Workspace**, **UI 1 · Agent Editor & Playground**, and **UI 2 · Knowledge Library & Thread Attachments** per [FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md) and [`frontend/plans/`](frontend/plans/):
 
-- **Stack & Configuration**: Next.js 16 (`output: "standalone"` with HTTP security headers in `next.config.ts`), React 19, TypeScript 5, Tailwind CSS v4 (`@tailwindcss/postcss`), TanStack Query v5, and `lucide-react`.
-- **Routes Shipped (UI 0)**:
+- **Stack & Shell (`src/components/`)**: Next.js 16 (`output: "standalone"` with HTTP security headers in `next.config.ts`), React 19, TypeScript 5, Tailwind CSS v4 (`@tailwindcss/postcss`), TanStack Query v5, `lucide-react`, `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex`, and `katex`. Desktop `AppShell` collapses into a `64px` (`w-16`) icon-only navigation strip preserving the `BA` brand mark, navigation icons, and identity link.
+- **Routes Shipped**:
   - `/` -> redirects to `/agents`.
-  - `/agents` -> connected agent catalog (`GET /api/v1/agents`) with backend readiness/degraded banner (`GET /api/v1/ping` + `/api/v1/health` + `/api/v1/workflows/capabilities`) distinguishing offline API, 503 initialization, empty catalog, and populated lists with explicit Retry recovery.
-  - `/settings/profile` -> mock developer tenant switcher (`X-User-ID`, `X-User-Role`) & live `GET /api/v1/users/me` profile + resource stats.
+  - `/agents` -> connected agent catalog (`GET /api/v1/agents`) with backend readiness/degraded banner (`GET /api/v1/ping` + `/api/v1/health` + `/api/v1/workflows/capabilities`) plus **Clone**, **Set Default**, and guarded **Delete** actions.
+  - `/agents/new` & `/agents/[agentId]` -> full `AgentConfig` editor preserving untouched subsections (`model`, `rag`, `memory`, `tools`, `structured_output`, `guardrails`, `execution`) across updates.
+  - `/agents/[agentId]/playground` & `/agents/[agentId]/playground/[threadId]` -> full-viewport VS Code-style Playground with SSE streaming (`POST /chat/stream`) and sync chat (`POST /chat`), Markdown + KaTeX rendering, collapsible reasoning trace, atomic pending-turn-to-history swap (preventing duplicate/gap flashes), `rag_preset` / `retrieval_mode` selectors, clickable `[Source N]` citations, and a 3-tab right side panel (**Recent threads**, **Configure agent**, **Knowledge & Assets**).
+  - `/knowledge` & `/knowledge/[documentId]` -> Knowledge Library with Global / All Tenant / Thread scope tabs, multipart upload (`POST /documents/upload` initializing fresh Playground threads via `GET /chat/{thread_id}/details`), `2500ms` ingestion polling (`PENDING`/`PARSING`), full-screen modal (`variant="modal"`) and standalone bookmarkable (`variant="page"`) Document & Chunk Inspector (`Cited source` highlighting, signed R2 URL refresh, authenticated blob download, **Retry**/**Reindex**/**Delete** with `409`/`502` handling), and scoped Hybrid RAG Search (`POST /documents/search`).
+  - `/settings/profile` -> mock developer tenant switcher (`X-User-ID`, `X-User-Role`) & live `GET /api/v1/users/me` profile + consolidated single-query resource stats.
 - **API Client & Tenant Cache Isolation (`frontend/src/lib/api/`)**:
-  - Single fetch client injecting `X-User-ID` and `X-User-Role` headers across every request, normalizing FastAPI string and validation-array error envelopes.
+  - Single fetch/stream/blob client (`apiFetch`, `apiStreamFetch`, `apiBlobFetch`) injecting `X-User-ID` and `X-User-Role` headers across every request and normalizing FastAPI error envelopes.
   - `generate:api` script compiles `src/lib/api/schema.d.ts` via `openapi-typescript` from live `/api/v1/openapi.json` or checked-in `frontend/openapi.snapshot.json`.
   - Tenant switches in `MockAuthProvider` cancel and clear the TanStack Query cache (`queryClient.clear()`) before re-fetching tenant-scoped queries.
-- **Verification**: Vitest + Testing Library unit/component suite (`npm run test`), TypeScript check (`npm run typecheck`), ESLint (`npm run lint`), production build (`npm run build`), and Playwright Chromium E2E tests (`npm run test:e2e`).
+- **Verification**: Vitest + Testing Library unit/component suite (`npm run test`, `9` test files / `27` tests), TypeScript check (`npm run typecheck`), ESLint (`npm run lint`), production build (`npm run build`), and Playwright Chromium E2E suite (`npm run test:e2e`, `4` Chromium E2E tests across UI 0, UI 1, and UI 2).
 
 ---
 
-## 18. Future Roadmap: Phase 3.2, Versioning & UI 1–6
+## 18. Future Roadmap: Phase 3.2, Versioning & UI 3–6
 
 - **Phase 3.2 (Observability & Production Monitoring)**:
   - Persisted redacted `WorkflowRunEvent` tracing is active; OpenTelemetry tracing, Prometheus metrics exporter, and external LLM trace instrumentation remain planned.
 - **Phase 4 (Versioning Foundation & Orchestration Primitives)**:
   - Pinned tool, agent, and structured-schema revisions per workflow run, followed by subgraph nesting and parallel/map-reduce orchestration.
-- **Phase 5 (Web Workspace Milestones UI 1–UI 6)**:
-  - Progressively build Agent Editor & Playground (UI 1), Knowledge Library & Thread Assets (UI 2), Workflow Run Viewer & Control (UI 3), Tools & Schemas Lab (UI 4), Visual Drag-and-Drop DAG Canvas (UI 5), and Admin/Operator Surfaces (UI 6).
+- **Phase 5 (Web Workspace Milestones UI 3–UI 6)**:
+  - Progressively build Workflow Run Viewer & Control (UI 3), Tools & Schemas Lab (UI 4), Visual Drag-and-Drop DAG Canvas (UI 5), and Admin/Operator Surfaces (UI 6).
 
 ---
 

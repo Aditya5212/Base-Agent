@@ -122,6 +122,8 @@ describe("PlaygroundView", () => {
     await user.click(screen.getByRole("button", { name: "Send" }));
 
     expect(await screen.findByText("Support desk: Hello!")).toBeInTheDocument();
+    expect(screen.getAllByText("Say hello")).toHaveLength(1);
+    expect(screen.getAllByText("Support desk: Hello!")).toHaveLength(1);
   });
 
   it("renders Markdown tables, KaTeX math equations, and opens inline Configure Agent side panel", async () => {
@@ -367,5 +369,168 @@ describe("PlaygroundView", () => {
     ).toBeInTheDocument();
     expect(historyFetches).toBeGreaterThanOrEqual(2);
     expect(screen.getByLabelText("Message to agent")).toHaveValue("Saved before drop");
+  });
+
+  it("supports thread documents, media assets, RAG citations with chunk links, and 502 cleanup retry", async () => {
+    const messages: Array<{ role: string; content: string }> = [];
+    let deleteAttempts = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/ping")) return jsonResponse({ status: "pong" });
+      if (url.endsWith("/health")) {
+        return jsonResponse({
+          status: "healthy",
+          environment: "test",
+          version: "0.1.0",
+          database: { connected: true, details: null },
+        });
+      }
+      if (url.endsWith("/agents/agent-1")) {
+        return jsonResponse({
+          id: "agent-1",
+          user_id: "ui-demo",
+          name: "Knowledge Bot",
+          description: null,
+          config: { model: { model_id: "deepseek-flash" } },
+          is_default: true,
+          is_published: false,
+          version: 1,
+          created_at: "2026-12-01T10:00:00Z",
+          updated_at: "2026-12-01T10:00:00Z",
+        });
+      }
+      if (url.endsWith("/chat/thread-rag/history")) {
+        return jsonResponse({
+          thread_id: "thread-rag",
+          total_messages: messages.length,
+          messages: [...messages],
+        });
+      }
+      if (url.endsWith("/chat/thread-rag/assets") && (!init?.method || init.method === "GET")) {
+        return jsonResponse([
+          {
+            id: "asset-1",
+            thread_id: "thread-rag",
+            asset_type: "image",
+            file_name: "diagram.png",
+            mime_type: "image/png",
+            file_size: 1024,
+            presigned_url: "https://r2.example/diagram.png",
+          },
+        ]);
+      }
+      if (url.includes("/documents?") && url.includes("thread_id=thread-rag")) {
+        return jsonResponse({
+          total: 1,
+          documents: [
+            {
+              id: "doc-t1",
+              thread_id: "thread-rag",
+              file_name: "thread-spec.md",
+              mime_type: "text/markdown",
+              file_size: 400,
+              status: "INDEXED",
+              error_message: null,
+              created_at: "2026-12-01T10:00:00Z",
+              download_url: null,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/chat/stream") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { message: string };
+        messages.push({ role: "human", content: body.message });
+        messages.push({ role: "ai", content: "Grounded answer from [Source 1]." });
+
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `event: end\ndata: ${JSON.stringify({
+                  type: "end",
+                  thread_id: "thread-rag",
+                  user_id: "ui-demo",
+                  response: "Grounded answer from [Source 1].",
+                  model: "deepseek-flash",
+                  history_length: 2,
+                  sources: [
+                    {
+                      source_id: 1,
+                      document_id: "doc-t1",
+                      chunk_id: "chunk-9",
+                      filename: "thread-spec.md",
+                      section: "Scope Isolation",
+                      content: "Thread documents stay isolated to thread-rag.",
+                    },
+                    {
+                      source_id: 2,
+                      document_id: null,
+                      chunk_id: null,
+                      filename: "legacy-note.txt",
+                      section: "Appendix",
+                      content: "Inline passage without document ID.",
+                    },
+                  ],
+                })}\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      if (url.endsWith("/chat/thread-rag") && init?.method === "DELETE") {
+        deleteAttempts += 1;
+        if (deleteAttempts === 1) {
+          return jsonResponse({ detail: "Lock busy during ingestion" }, 502);
+        }
+        messages.length = 0;
+        return jsonResponse({ thread_id: "thread-rag", deleted: true, message: "Cleared" });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const user = userEvent.setup();
+    renderPlayground("agent-1", "thread-rag");
+
+    await screen.findByText(/Start a conversation/i);
+
+    // Open Knowledge & Assets right drawer
+    await user.click(screen.getByRole("button", { name: "Toggle knowledge and assets panel" }));
+    expect(await screen.findByText("thread-spec.md")).toBeInTheDocument();
+    expect(screen.getByText("diagram.png")).toBeInTheDocument();
+
+    // Enable Use RAG and send prompt
+    await user.click(screen.getByLabelText("Use RAG"));
+    expect(screen.getByLabelText("RAG preset")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Message to agent"), "What does thread-spec say?");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    // Cited chunk link (when document_id exists) + fallback inline button (when missing)
+    const citedLink = await screen.findByRole("link", {
+      name: /\[Source 1\] thread-spec\.md · Scope Isolation/,
+    });
+    expect(citedLink).toHaveAttribute(
+      "href",
+      "/knowledge/doc-t1?chunkId=chunk-9&returnTo=%2Fagents%2Fagent-1%2Fplayground%2Fthread-rag",
+    );
+    expect(
+      screen.getByRole("button", { name: /\[Source 2\] legacy-note\.txt · Appendix/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Inline passage without document ID."),
+    ).toBeInTheDocument();
+
+    // 502 cleanup failure keeps retry action available, then succeeds on retry
+    await user.click(screen.getByRole("button", { name: /Clear thread/i }));
+    await user.click(screen.getByRole("button", { name: /Confirm clear/i }));
+    expect(await screen.findByText("Lock busy during ingestion")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry cleanup" }));
+    await waitFor(() => expect(deleteAttempts).toBe(2));
   });
 });

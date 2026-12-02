@@ -17,7 +17,9 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowLeft,
+  BookOpen,
   Bot,
+  ExternalLink,
   History,
   MessageSquarePlus,
   RefreshCw,
@@ -34,13 +36,24 @@ import { StatusBadge } from "@/components/layout/status-badge";
 import { useLiveAnnouncer } from "@/components/providers";
 import { useMockAuth } from "@/features/auth/mock-auth-context";
 import {
+  buildDocumentInspectHref,
+  RAG_PRESETS,
+  RETRIEVAL_MODES,
+} from "@/features/knowledge/knowledge-helpers";
+import { fetchThreadHistory } from "@/lib/api/endpoints";
+import {
   queryKeys,
   useAgent,
   useDeleteThread,
   useSendChat,
   useThreadHistory,
 } from "@/lib/api/hooks";
-import type { ChatMessage } from "@/lib/api/types";
+import type {
+  ChatMessage,
+  RagPreset,
+  RetrievalMode,
+  RetrievedSourceItem,
+} from "@/lib/api/types";
 
 import { ConfigureAgentPanel } from "./configure-agent-panel";
 import { MarkdownMessage } from "./markdown-message";
@@ -51,11 +64,12 @@ import {
   type RecentThreadEntry,
 } from "./recent-threads";
 import { streamChatMessage } from "./sse-decoder";
+import { ThreadKnowledgePanel } from "./thread-knowledge-panel";
 
 // ---- Constants -----------------------------------------------------------
 
 type TransportMode = "stream" | "sync";
-type LeftPanelKind = "threads" | "configure" | null;
+type RightPanelKind = "threads" | "configure" | "knowledge" | null;
 
 const BOTTOM_PIN_THRESHOLD_PX = 80;
 
@@ -71,6 +85,8 @@ interface PendingTurnState {
   assistantText: string;
   reasoningText: string;
   modelLabel: string | null;
+  baseMessageCount: number;
+  isFinalizing?: boolean;
 }
 
 // ---- Public API ----------------------------------------------------------
@@ -99,20 +115,26 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
   const { identity, isReady } = useMockAuth();
   const { announce } = useLiveAnnouncer();
 
-  const agentQuery = useAgent(agentId);
-  const historyQuery = useThreadHistory(threadId);
-  const sendChatMutation = useSendChat();
-  const deleteThreadMutation = useDeleteThread();
-
-  const [draftInput, setDraftInput] = useState("");
-  const [transportMode, setTransportMode] = useState<TransportMode>("stream");
-  const [useRag, setUseRag] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isSyncingInterrupted, setIsSyncingInterrupted] = useState(false);
   const [pendingTurn, setPendingTurn] = useState<PendingTurnState | null>(null);
+  const agentQuery = useAgent(agentId);
+  const historyQuery = useThreadHistory(threadId, {
+    paused: Boolean(pendingTurn && !pendingTurn.isFinalizing),
+  });
+  const sendChatMutation = useSendChat();
+  const deleteThreadMutation = useDeleteThread();
+  const [draftInput, setDraftInput] = useState("");
+  const [transportMode, setTransportMode] = useState<TransportMode>("stream");
+  const [useRag, setUseRag] = useState(false);
+  const [ragPreset, setRagPreset] = useState<RagPreset>("balanced");
+  const [retrievalMode, setRetrievalMode] = useState<RetrievalMode>("hybrid");
+  const [selectedImageRefs, setSelectedImageRefs] = useState<string[]>([]);
+  const [latestSources, setLatestSources] = useState<RetrievedSourceItem[]>([]);
   const [turnError, setTurnError] = useState<string | null>(null);
+  const [clearThreadFailed, setClearThreadFailed] = useState(false);
   const [confirmClearThread, setConfirmClearThread] = useState(false);
-  const [activeSidePanel, setActiveSidePanel] = useState<LeftPanelKind>("threads");
+  const [activeSidePanel, setActiveSidePanel] = useState<RightPanelKind>("threads");
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const [recentThreads, setRecentThreads] = useState<RecentThreadEntry[]>(() =>
     isReady ? readRecentThreads(identity.userId, agentId) : [],
@@ -138,6 +160,18 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
     }
     return true;
   });
+
+  useEffect(() => {
+    if (!pendingTurn?.isFinalizing) {
+      return;
+    }
+    // Clear pending state right after persisted history catches up (or 1500ms fallback if nothing persisted).
+    const delayMs = visibleMessages.length >= pendingTurn.baseMessageCount + 2 ? 0 : 1500;
+    const timer = window.setTimeout(() => {
+      setPendingTurn((prev) => (prev?.isFinalizing ? null : prev));
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [pendingTurn, visibleMessages.length]);
 
   useEffect(() => {
     const el = transcriptRef.current;
@@ -169,8 +203,14 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
     el.scrollTop = el.scrollHeight;
   };
 
-  const toggleSidePanel = (panel: Exclude<LeftPanelKind, null>) => {
+  const toggleSidePanel = (panel: Exclude<RightPanelKind, null>) => {
     setActiveSidePanel((prev) => (prev === panel ? null : panel));
+  };
+
+  const handleToggleImageRef = (refValue: string) => {
+    setSelectedImageRefs((prev) =>
+      prev.includes(refValue) ? prev.filter((item) => item !== refValue) : [...prev, refValue],
+    );
   };
 
   const isSending =
@@ -189,17 +229,35 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
       return;
     }
     setTurnError(null);
+    setClearThreadFailed(false);
     try {
       await deleteThreadMutation.mutateAsync(threadId);
       removeRecentThread(identity.userId, threadId);
       setRecentThreads(readRecentThreads(identity.userId, agentId));
+      setLatestSources([]);
       setConfirmClearThread(false);
       await historyQuery.refetch();
       announce("Cleared thread conversation history.");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Could not clear thread memory.";
+      // Keep the thread available for retry if external cleanup or lock acquisition failed (409/502).
+      setClearThreadFailed(true);
       setTurnError(msg);
       announce(`Clear thread failed: ${msg}`);
+    }
+  };
+
+  const commitCompletedTurnHistory = async () => {
+    try {
+      const freshHistory = await fetchThreadHistory(identity, threadId);
+      queryClient.setQueryData(
+        queryKeys.threadHistory(identity.userId, threadId),
+        freshHistory,
+      );
+    } catch {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.threadHistory(identity.userId, threadId),
+      });
     }
   };
 
@@ -213,6 +271,7 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
     isPinnedToBottomRef.current = true;
     setShowJumpToBottom(false);
     setTurnError(null);
+    setClearThreadFailed(false);
 
     const requestBody = {
       agent_id: agentId,
@@ -220,7 +279,12 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
       user_id: identity.userId,
       message: trimmed,
       use_rag: useRag,
+      rag_preset: useRag ? ragPreset : undefined,
+      retrieval_mode: useRag ? retrievalMode : undefined,
+      images: selectedImageRefs.length > 0 ? selectedImageRefs : undefined,
     };
+
+    const baseMessageCount = visibleMessages.length;
 
     if (transportMode === "sync") {
       setPendingTurn({
@@ -228,22 +292,31 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
         assistantText: "",
         reasoningText: "",
         modelLabel: agentQuery.data?.config?.model?.model_id ?? null,
+        baseMessageCount,
       });
       setDraftInput("");
 
       try {
         const result = await sendChatMutation.mutateAsync(requestBody);
+        setPendingTurn((prev) =>
+          prev
+            ? {
+                ...prev,
+                assistantText: result.response,
+                modelLabel: result.model,
+                isFinalizing: true,
+              }
+            : prev,
+        );
+        setLatestSources(Array.isArray(result.sources) ? (result.sources as RetrievedSourceItem[]) : []);
+        setSelectedImageRefs([]);
         recordRecentThread(identity.userId, {
           threadId,
           agentId,
           preview: trimmed,
         });
         setRecentThreads(readRecentThreads(identity.userId, agentId));
-        await queryClient.invalidateQueries({
-          queryKey: queryKeys.threadHistory(identity.userId, threadId),
-        });
-        await historyQuery.refetch();
-        setPendingTurn(null);
+        await commitCompletedTurnHistory();
         announce(`Reply received from ${result.model}.`);
       } catch (err) {
         setDraftInput(trimmed);
@@ -266,6 +339,7 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
       assistantText: "",
       reasoningText: "",
       modelLabel: agentQuery.data?.config?.model?.model_id ?? null,
+      baseMessageCount,
     });
 
     let completedNormally = false;
@@ -291,6 +365,7 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
                     ...prev,
                     assistantText: evt.response || prev.assistantText,
                     modelLabel: evt.model || prev.modelLabel,
+                    isFinalizing: true,
                   }
                 : prev,
             );
@@ -300,17 +375,17 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
       );
 
       completedNormally = true;
+      setLatestSources(
+        Array.isArray(endEvent.sources) ? (endEvent.sources as RetrievedSourceItem[]) : [],
+      );
+      setSelectedImageRefs([]);
       recordRecentThread(identity.userId, {
         threadId,
         agentId,
         preview: trimmed,
       });
       setRecentThreads(readRecentThreads(identity.userId, agentId));
-      await queryClient.invalidateQueries({
-        queryKey: queryKeys.threadHistory(identity.userId, threadId),
-      });
-      await historyQuery.refetch();
-      setPendingTurn(null);
+      await commitCompletedTurnHistory();
       announce(`Reply completed using ${endEvent.model || "configured model"}.`);
     } catch (err) {
       if (!abortController.signal.aborted && !completedNormally) {
@@ -336,6 +411,16 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
       inFlightRef.current = false;
     }
   };
+
+  const turnCommitted = Boolean(
+    pendingTurn?.isFinalizing &&
+      visibleMessages.length >= pendingTurn.baseMessageCount + 2,
+  );
+  const activePendingTurn = pendingTurn && !turnCommitted ? pendingTurn : null;
+  const displayedMessages = activePendingTurn
+    ? visibleMessages.slice(0, activePendingTurn.baseMessageCount)
+    : visibleMessages;
+  const showPendingTurn = Boolean(activePendingTurn);
 
   const agent = agentQuery.data ?? null;
   const activeModel = agent?.config?.model?.model_id ?? "default";
@@ -476,7 +561,7 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
             aria-label="Conversation transcript"
             className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-6"
           >
-            {historyQuery.isPending && !pendingTurn && (
+            {historyQuery.isPending && !showPendingTurn && (
               <div aria-busy="true" className="space-y-3">
                 <div className="h-12 w-2/3 animate-pulse rounded-lg bg-slate-100" />
                 <div className="ml-auto h-16 w-3/4 animate-pulse rounded-lg bg-slate-100" />
@@ -505,8 +590,8 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
 
             {!historyQuery.isPending &&
               !historyQuery.isError &&
-              visibleMessages.length === 0 &&
-              !pendingTurn && (
+              displayedMessages.length === 0 &&
+              !showPendingTurn && (
                 <div className="mx-auto max-w-2xl rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-8 text-center">
                   <Bot className="mx-auto h-7 w-7 text-slate-400" aria-hidden="true" />
                   <p className="mt-2 text-sm font-medium text-slate-800">
@@ -519,14 +604,31 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
                 </div>
               )}
 
-            {visibleMessages.map((msg, idx) => (
-              <TranscriptBubble key={msg.id ?? `${msg.role}-${idx}`} message={msg} />
-            ))}
+            {displayedMessages.map((msg, idx) => {
+              const isLatestAssistant =
+                msg.role === "ai" &&
+                idx ===
+                  displayedMessages.reduce(
+                    (lastIdx, candidate, i) => (candidate.role === "ai" ? i : lastIdx),
+                    -1,
+                  );
 
-            {pendingTurn && (
+              return (
+                <TranscriptBubble
+                  key={msg.id ?? `${msg.role}-${idx}`}
+                  message={msg}
+                  sources={isLatestAssistant ? latestSources : undefined}
+                  agentId={agentId}
+                  threadId={threadId}
+                  onOpenSourcesPanel={() => setActiveSidePanel("knowledge")}
+                />
+              );
+            })}
+
+            {showPendingTurn && activePendingTurn && (
               <>
                 <TranscriptBubble
-                  message={{ role: "human", content: pendingTurn.userMessage }}
+                  message={{ role: "human", content: activePendingTurn.userMessage }}
                 />
                 <div className="flex items-start gap-3">
                   <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700">
@@ -535,33 +637,35 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
                   <div className="min-w-0 max-w-4xl flex-1 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-sm text-slate-900">
                     <div className="flex items-center gap-2 text-xs text-slate-500">
                       <span className="font-semibold text-slate-700">Assistant</span>
-                      {pendingTurn.modelLabel && (
-                        <span className="font-mono">{pendingTurn.modelLabel}</span>
+                      {activePendingTurn.modelLabel && (
+                        <span className="font-mono">{activePendingTurn.modelLabel}</span>
                       )}
                       <StatusBadge
-                        tone="running"
+                        tone={activePendingTurn.isFinalizing ? "neutral" : "running"}
                         label={
-                          pendingTurn.assistantText || pendingTurn.reasoningText
-                            ? "Streaming"
-                            : "Connecting"
+                          activePendingTurn.isFinalizing
+                            ? "Syncing"
+                            : activePendingTurn.assistantText || activePendingTurn.reasoningText
+                              ? "Streaming"
+                              : "Connecting"
                         }
                         icon="spinner"
                       />
                     </div>
 
-                    {pendingTurn.reasoningText && (
+                    {activePendingTurn.reasoningText && (
                       <details className="rounded border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
                         <summary className="cursor-pointer font-medium text-slate-700">
                           Reasoning trace
                         </summary>
                         <pre className="mt-2 whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-600">
-                          {pendingTurn.reasoningText}
+                          {activePendingTurn.reasoningText}
                         </pre>
                       </details>
                     )}
 
-                    {pendingTurn.assistantText ? (
-                      <MarkdownMessage content={pendingTurn.assistantText} />
+                    {activePendingTurn.assistantText ? (
+                      <MarkdownMessage content={activePendingTurn.assistantText} />
                     ) : (
                       <p className="text-sm text-slate-500">Waiting for model response...</p>
                     )}
@@ -593,13 +697,28 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
                 <span>{turnError}</span>
               </div>
-              <button
-                type="button"
-                onClick={() => setTurnError(null)}
-                className="shrink-0 rounded px-2 py-0.5 font-medium text-red-800 hover:bg-red-100"
-              >
-                Dismiss
-              </button>
+              <div className="flex shrink-0 items-center gap-2">
+                {clearThreadFailed && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearThread()}
+                    disabled={deleteThreadMutation.isPending}
+                    className="rounded border border-red-300 bg-white px-2 py-0.5 font-medium text-red-800 hover:bg-red-100"
+                  >
+                    Retry cleanup
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTurnError(null);
+                    setClearThreadFailed(false);
+                  }}
+                  className="rounded px-2 py-0.5 font-medium text-red-800 hover:bg-red-100"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 
@@ -630,7 +749,7 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
             />
 
             <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
                 <label className="inline-flex items-center gap-1.5">
                   <span>Mode:</span>
                   <select
@@ -655,6 +774,50 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
                   />
                   <span>Use RAG</span>
                 </label>
+
+                {useRag && (
+                  <>
+                    <label className="inline-flex items-center gap-1">
+                      <span>Preset:</span>
+                      <select
+                        aria-label="RAG preset"
+                        value={ragPreset}
+                        disabled={isSending}
+                        onChange={(e) => setRagPreset(e.target.value as RagPreset)}
+                        className="rounded border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-800"
+                      >
+                        {RAG_PRESETS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="inline-flex items-center gap-1">
+                      <span>Strategy:</span>
+                      <select
+                        aria-label="RAG retrieval mode"
+                        value={retrievalMode}
+                        disabled={isSending}
+                        onChange={(e) => setRetrievalMode(e.target.value as RetrievalMode)}
+                        className="rounded border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-800"
+                      >
+                        {RETRIEVAL_MODES.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                )}
+
+                {selectedImageRefs.length > 0 && (
+                  <span className="rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                    {selectedImageRefs.length} image(s) attached
+                  </span>
+                )}
               </div>
 
               <button
@@ -673,16 +836,29 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
         {activeSidePanel !== null && (
           <aside
             aria-label={
-              activeSidePanel === "configure" ? "Configure agent side panel" : "Recent on this device"
+              activeSidePanel === "configure"
+                ? "Configure agent side panel"
+                : activeSidePanel === "knowledge"
+                  ? "Knowledge and assets side panel"
+                  : "Recent on this device"
             }
             className={`z-20 flex min-h-0 shrink-0 flex-col border-l border-slate-200 bg-white ${
-              activeSidePanel === "configure" ? "w-80 sm:w-96" : "w-68 sm:w-72"
+              activeSidePanel === "threads" ? "w-68 sm:w-72" : "w-80 sm:w-96"
             } max-lg:fixed max-lg:inset-y-0 max-lg:right-11 max-lg:shadow-xl`}
           >
             {activeSidePanel === "configure" ? (
               <ConfigureAgentPanel
                 agent={agent}
                 isLoading={agentQuery.isPending}
+                onClose={() => setActiveSidePanel(null)}
+              />
+            ) : activeSidePanel === "knowledge" ? (
+              <ThreadKnowledgePanel
+                agentId={agentId}
+                threadId={threadId}
+                sources={latestSources}
+                selectedImageRefs={selectedImageRefs}
+                onToggleImageRef={handleToggleImageRef}
                 onClose={() => setActiveSidePanel(null)}
               />
             ) : (
@@ -786,13 +962,40 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
           >
             <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
           </button>
+
+          <button
+            type="button"
+            onClick={() => toggleSidePanel("knowledge")}
+            aria-label="Toggle knowledge and assets panel"
+            aria-pressed={activeSidePanel === "knowledge"}
+            title="Knowledge, attachments & citations"
+            className={`flex h-8 w-8 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+              activeSidePanel === "knowledge"
+                ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                : "border-transparent text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+            }`}
+          >
+            <BookOpen className="h-4 w-4" aria-hidden="true" />
+          </button>
         </div>
       </div>
     </AppShell>
   );
 }
 
-function TranscriptBubble({ message }: { message: ChatMessage }) {
+function TranscriptBubble({
+  message,
+  sources,
+  agentId,
+  threadId,
+  onOpenSourcesPanel,
+}: {
+  message: ChatMessage;
+  sources?: RetrievedSourceItem[];
+  agentId?: string;
+  threadId?: string;
+  onOpenSourcesPanel?: () => void;
+}) {
   if (message.role === "tool") {
     return (
       <div className="flex items-start gap-3">
@@ -812,6 +1015,8 @@ function TranscriptBubble({ message }: { message: ChatMessage }) {
   }
 
   const isHuman = message.role === "human" || message.role === "user";
+  const returnPath =
+    agentId && threadId ? `/agents/${agentId}/playground/${threadId}` : undefined;
 
   return (
     <div className={`flex items-start gap-3 ${isHuman ? "flex-row-reverse" : ""}`}>
@@ -843,6 +1048,62 @@ function TranscriptBubble({ message }: { message: ChatMessage }) {
           <div className="whitespace-pre-wrap">{message.content}</div>
         ) : (
           <MarkdownMessage content={message.content} />
+        )}
+
+        {!isHuman && sources && sources.length > 0 && (
+          <div className="mt-3 border-t border-slate-200 pt-2.5">
+            <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+              <span>Citations ({sources.length})</span>
+              {onOpenSourcesPanel && (
+                <button
+                  type="button"
+                  onClick={onOpenSourcesPanel}
+                  className="font-medium normal-case text-indigo-700 hover:underline"
+                >
+                  Open sources drawer
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {sources.map((src, idx) => {
+                const docId =
+                  typeof src.document_id === "string" && src.document_id.trim()
+                    ? src.document_id.trim()
+                    : null;
+                const chunkId =
+                  typeof src.chunk_id === "string" && src.chunk_id.trim()
+                    ? src.chunk_id.trim()
+                    : null;
+                const label = `[Source ${src.source_id ?? idx + 1}] ${src.filename || "Source"}${
+                  src.section ? ` · ${src.section}` : ""
+                }`;
+
+                if (docId) {
+                  return (
+                    <Link
+                      key={`${docId}-${chunkId ?? idx}`}
+                      href={buildDocumentInspectHref(docId, { chunkId, returnTo: returnPath })}
+                      className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-white px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50"
+                    >
+                      <span>{label}</span>
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    </Link>
+                  );
+                }
+
+                return (
+                  <button
+                    key={`inline-${idx}`}
+                    type="button"
+                    onClick={onOpenSourcesPanel}
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         )}
       </div>
     </div>

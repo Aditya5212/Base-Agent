@@ -15,7 +15,7 @@ Backend tests run offline by default. To include database tests, set `TEST_DATAB
 - **Phase 2 (Workflow Execution, Visibility & Recovery — ⚙️ Offline Verified / Live DB Gate Pending):** Eight executable node types, conditional routing, retry/fallback wrappers, isolated persistent checkpoints, approval/resume, payload validation, graph snapshots, ordered trace events (`/events`), redacted state inspection (`/state`), pause/cancel controls, leased Taskiq worker heartbeats, dispatch-exhaustion terminal failure recovery, caller-thread scope preservation (`has_caller_thread`), and HTTP idempotency-key retry safety. Two additional schema node types (`parallel`, `subgraph`) are reserved and rejected until implemented.
 - **Phase 3 (Tool Builder & Knowledge Integration — ✅ Complete):** Dynamic tool builder supporting HTTP/REST APIs, AST-sandboxed Python code execution, and read-only SQL queries with symmetric Fernet encryption at rest; runtime dynamic Pydantic schema compilation and LangChain `BaseTool` registry; per-node knowledge attachment; modular RAG research suite (Exploitation vs Exploration).
 - **Phase 3.2 (Observability & Production Monitoring — 🚧 In Progress):** Workflow trace event persistence is active; OpenTelemetry distributed tracing, Prometheus metrics exporter, and external LLM trace instrumentation remain in progress.
-- **Frontend UI 0 (Connected Workspace — ✅ Complete):** Next.js 16 App Router workspace (`frontend/`) with left navigation shell, mock `X-User-ID`/`X-User-Role` identity switcher with cache clearing, OpenAPI TypeScript contract client, TanStack Query hooks, API ping/health/capability recovery states, `/agents` catalog, `/settings/profile`, Vitest unit/component suite, and Playwright E2E suite. UI 1–UI 6 remain planned in [FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md).
+- **Frontend UI 0–UI 2 (Connected Workspace, Agent Playground & Knowledge Library — ✅ Complete):** Next.js 16 App Router workspace (`frontend/`) with collapsible icon-rail shell, mock `X-User-ID`/`X-User-Role` identity switcher with cache clearing, OpenAPI TypeScript contract client (JSON + SSE stream + authenticated blob downloads), `/agents` catalog/editor (`/agents/new`, `/agents/:id`), full-viewport Playground (`/agents/:id/playground/:threadId`) with SSE streaming, Markdown/KaTeX rendering, atomic pending-turn history swap, 3-tab right drawer (`Recent threads`, `Configure agent`, `Knowledge & Assets`), clickable per-chunk citations, centralized Knowledge Library (`/knowledge`, `/knowledge/:docId`) with modal & standalone chunk inspector + scoped RAG search sandbox, Vitest (`9` files, `27` tests), and Playwright E2E (`4` Chromium tests). UI 3–UI 6 remain planned in [FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md).
 
 ---
 
@@ -154,19 +154,20 @@ Base-Agent/
 │       ├── __init__.py
 │       ├── document_tasks.py   # process_document_task worker task
 │       └── workflow_tasks.py   # execute_workflow_task worker with lease & heartbeat
-├── frontend/                   # Next.js 16 App Router workspace (UI 0 complete)
+├── frontend/                   # Next.js 16 App Router workspace (UI 0–UI 2 complete)
 │   ├── Dockerfile              # Multi-stage Node 24 standalone production image
 │   ├── next.config.ts          # Standalone output & baseline HTTP security headers
 │   ├── openapi.snapshot.json   # Checked-in FastAPI OpenAPI snapshot for typegen
 │   ├── package.json            # Dependencies & scripts (dev, build, lint, typecheck, test, test:e2e)
+│   ├── plans/                  # Phase-by-phase frontend plans & verification checklists
 │   ├── scripts/
 │   │   └── generate-api.mjs    # OpenAPI TypeScript generator (live API or snapshot fallback)
 │   ├── src/
-│   │   ├── app/                # App Router pages (/, /agents, /settings/profile)
-│   │   ├── components/         # Shared UI providers, AppShell, StatusBadge
-│   │   ├── features/           # Domain modules (auth mock switcher, agents, settings) & Vitest specs
-│   │   └── lib/                # Env config, OpenAPI types, fetch client & TanStack Query hooks
-│   └── e2e/                    # Playwright Chromium E2E tests
+│   │   ├── app/                # App Router pages (/, /agents/*, /knowledge/*, /settings/profile)
+│   │   ├── components/         # Shared UI providers, collapsible icon-rail AppShell, StatusBadge
+│   │   ├── features/           # Domain modules (auth, agents/playground, knowledge, settings) & specs
+│   │   └── lib/                # Env config, OpenAPI types, JSON/SSE/blob client & TanStack Query hooks
+│   └── e2e/                    # Playwright Chromium E2E tests (ui0, ui1, ui2)
 ├── scripts/
 │   ├── live_api_checkpoint.py  # Live API verification helper
 │   ├── reset_db_and_seed_root.py # Development DB reset & root seed script
@@ -474,7 +475,7 @@ npm run build
 npm run test:e2e
 ```
 
-Verified UI 0 suite results: `typecheck` (0 errors), `lint` (0 errors/warnings), `vitest` (`3` test files, `10` tests passed), Next.js `build` (`6/6` routes generated with `output: "standalone"`), and Playwright `test:e2e` (`2` Chromium tests passed).
+Verified UI 0–UI 2 suite results: `typecheck` (0 errors), `lint` (0 errors/warnings), `vitest` (`9` test files, `27` tests passed), Next.js `build` (`10` App Router routes with `output: "standalone"`), and Playwright `test:e2e` (`4` Chromium tests passed).
 
 ### Running Live Interactive Verification Scripts
 
@@ -547,4 +548,6 @@ uv run python scripts/test_multi_agent_structured_workflow.py
 - [ ] **Phase 4: Versioning Foundation & Advanced Orchestration (Pinned revisions & Cross-Workflow Subgraphs)**
 - [🚧] **Phase 5: Web Workspace Frontend (`frontend/`, Next.js 16 & React Flow)**
   - [x] UI 0: Connected workspace shell, mock tenant switcher, OpenAPI client, `/agents` list & `/settings/profile`
-  - [ ] UI 1–UI 6: Agent editor, playground, knowledge library, workflow viewer & visual DAG canvas (see [FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md))
+  - [x] UI 1: Agent editor (`/agents/new`, `/agents/:agentId`), catalog actions & full-viewport VS Code Playground with SSE streaming and Markdown/KaTeX rendering
+  - [x] UI 2: Centralized Knowledge Library (`/knowledge`, `/knowledge/:documentId` modal & standalone chunk inspector), scoped RAG search, Playground Knowledge & Assets drawer, and per-chunk citations
+  - [ ] UI 3–UI 6: Workflow viewer/controls, tools & schemas lab, visual DAG canvas & admin surfaces (see [FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md](FRONTEND_SETUP_AND_MILESTONES_2026-11-29.md))

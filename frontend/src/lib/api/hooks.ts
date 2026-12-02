@@ -8,26 +8,46 @@ import {
   createAgent,
   createUserAccount,
   deleteAgent,
+  deleteDocument,
   deleteThread,
   fetchAgent,
   fetchAgents,
   fetchCapabilities,
   fetchCurrentUser,
+  fetchDocumentChunks,
+  fetchDocumentDetail,
+  fetchDocuments,
   fetchHealth,
+  fetchKnowledgeStats,
   fetchPing,
+  fetchThreadAssets,
+  fetchThreadDetails,
   fetchThreadHistory,
+  reindexDocument,
+  retryDocument,
+  searchDocuments,
   sendChatMessage,
   setDefaultAgent,
   updateAgent,
+  uploadDocument,
+  uploadThreadAsset,
   type ListAgentsParams,
+  type ListDocumentsParams,
+  type UploadDocumentParams,
 } from "./endpoints";
 import type {
   AgentCloneRequest,
   AgentCreate,
   AgentUpdate,
   ChatRequest,
+  RAGSearchRequest,
+  ReindexDocumentRequest,
+  RetryDocumentRequest,
   UserCreate,
 } from "./types";
+
+const ACTIVE_INGESTION_POLL_MS = 2500;
+const PROCESSING_STATUSES = new Set(["PENDING", "PARSING"]);
 
 export const queryKeys = {
   ping: () => ["system", "ping"] as const,
@@ -39,6 +59,27 @@ export const queryKeys = {
   agent: (userId: string, agentId: string) => ["tenant", userId, "agent", agentId] as const,
   threadHistory: (userId: string, threadId: string) =>
     ["tenant", userId, "thread", threadId, "history"] as const,
+  threadDetails: (userId: string, threadId: string) =>
+    ["tenant", userId, "thread", threadId, "details"] as const,
+  threadAssets: (userId: string, threadId: string) =>
+    ["tenant", userId, "thread", threadId, "assets"] as const,
+  knowledgeStats: (userId: string) => ["tenant", userId, "documents", "stats"] as const,
+  documents: (userId: string, params: ListDocumentsParams) =>
+    [
+      "tenant",
+      userId,
+      "documents",
+      "list",
+      params.threadId ?? "all",
+      params.search ?? "",
+      params.statusFilter ?? "",
+      params.limit ?? 50,
+      params.offset ?? 0,
+    ] as const,
+  documentDetail: (userId: string, documentId: string) =>
+    ["tenant", userId, "documents", "detail", documentId] as const,
+  documentChunks: (userId: string, documentId: string, limit: number, offset: number) =>
+    ["tenant", userId, "documents", "chunks", documentId, limit, offset] as const,
 };
 
 export function usePing() {
@@ -187,12 +228,16 @@ export function useDeleteAgent() {
   });
 }
 
-export function useThreadHistory(threadId: string) {
+export function useThreadHistory(
+  threadId: string,
+  options?: { paused?: boolean },
+) {
   const { identity, isReady } = useMockAuth();
   return useQuery({
     queryKey: queryKeys.threadHistory(identity.userId, threadId),
     queryFn: () => fetchThreadHistory(identity, threadId),
-    enabled: isReady && Boolean(threadId),
+    enabled: isReady && Boolean(threadId) && !options?.paused,
+    refetchOnWindowFocus: false,
     retry: false,
   });
 }
@@ -223,6 +268,182 @@ export function useDeleteThread() {
       queryClient.removeQueries({
         queryKey: queryKeys.threadHistory(identity.userId, threadId),
       });
+      await queryClient.invalidateQueries({
+        queryKey: ["tenant", identity.userId, "documents"],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["tenant", identity.userId, "thread", threadId],
+      });
     },
+  });
+}
+
+export function useThreadDetails(threadId: string) {
+  const { identity, isReady } = useMockAuth();
+  return useQuery({
+    queryKey: queryKeys.threadDetails(identity.userId, threadId),
+    queryFn: () => fetchThreadDetails(identity, threadId),
+    enabled: isReady && Boolean(threadId),
+    retry: false,
+  });
+}
+
+export function useThreadAssets(threadId: string) {
+  const { identity, isReady } = useMockAuth();
+  return useQuery({
+    queryKey: queryKeys.threadAssets(identity.userId, threadId),
+    queryFn: () => fetchThreadAssets(identity, threadId),
+    enabled: isReady && Boolean(threadId),
+    retry: false,
+  });
+}
+
+export function useUploadThreadAsset(threadId: string) {
+  const { identity } = useMockAuth();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    retry: false,
+    mutationFn: (file: File) => uploadThreadAsset(identity, threadId, file),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.threadAssets(identity.userId, threadId),
+      });
+    },
+  });
+}
+
+export function useKnowledgeStats() {
+  const { identity, isReady } = useMockAuth();
+  return useQuery({
+    queryKey: queryKeys.knowledgeStats(identity.userId),
+    queryFn: () => fetchKnowledgeStats(identity),
+    enabled: isReady,
+    retry: false,
+  });
+}
+
+export function useDocumentsList(params: ListDocumentsParams) {
+  const { identity, isReady } = useMockAuth();
+  return useQuery({
+    queryKey: queryKeys.documents(identity.userId, params),
+    queryFn: () => fetchDocuments(identity, params),
+    enabled: isReady,
+    retry: false,
+    refetchInterval: (query) => {
+      const docs = query.state.data?.documents ?? [];
+      return docs.some((doc) => PROCESSING_STATUSES.has(doc.status.toUpperCase()))
+        ? ACTIVE_INGESTION_POLL_MS
+        : false;
+    },
+  });
+}
+
+export function useUploadDocument() {
+  const { identity } = useMockAuth();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    retry: false,
+    mutationFn: (params: UploadDocumentParams) => uploadDocument(identity, params),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["tenant", identity.userId, "documents"],
+      });
+    },
+  });
+}
+
+export function useDocumentDetail(documentId: string) {
+  const { identity, isReady } = useMockAuth();
+  return useQuery({
+    queryKey: queryKeys.documentDetail(identity.userId, documentId),
+    queryFn: () => fetchDocumentDetail(identity, documentId),
+    enabled: isReady && Boolean(documentId),
+    retry: false,
+    refetchInterval: (query) => {
+      const status = query.state.data?.status?.toUpperCase() ?? "";
+      return PROCESSING_STATUSES.has(status) ? ACTIVE_INGESTION_POLL_MS : false;
+    },
+  });
+}
+
+export function useDocumentChunks(
+  documentId: string,
+  params: { limit?: number; offset?: number; enabled?: boolean } = {},
+) {
+  const { identity, isReady } = useMockAuth();
+  const limit = params.limit ?? 50;
+  const offset = params.offset ?? 0;
+
+  return useQuery({
+    queryKey: queryKeys.documentChunks(identity.userId, documentId, limit, offset),
+    queryFn: () => fetchDocumentChunks(identity, documentId, { limit, offset }),
+    enabled: isReady && Boolean(documentId) && (params.enabled ?? true),
+    retry: false,
+  });
+}
+
+export function useReindexDocument() {
+  const { identity } = useMockAuth();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    retry: false,
+    mutationFn: (params: { documentId: string; payload: ReindexDocumentRequest }) =>
+      reindexDocument(identity, params.documentId, params.payload),
+    onSuccess: async (_res, params) => {
+      await queryClient.invalidateQueries({
+        queryKey: ["tenant", identity.userId, "documents"],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.documentDetail(identity.userId, params.documentId),
+      });
+    },
+  });
+}
+
+export function useRetryDocument() {
+  const { identity } = useMockAuth();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    retry: false,
+    mutationFn: (params: { documentId: string; payload?: RetryDocumentRequest }) =>
+      retryDocument(identity, params.documentId, params.payload),
+    onSuccess: async (_res, params) => {
+      await queryClient.invalidateQueries({
+        queryKey: ["tenant", identity.userId, "documents"],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.documentDetail(identity.userId, params.documentId),
+      });
+    },
+  });
+}
+
+export function useDeleteDocument() {
+  const { identity } = useMockAuth();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    retry: false,
+    mutationFn: (documentId: string) => deleteDocument(identity, documentId),
+    onSuccess: async (_res, documentId) => {
+      queryClient.removeQueries({
+        queryKey: queryKeys.documentDetail(identity.userId, documentId),
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["tenant", identity.userId, "documents"],
+      });
+    },
+  });
+}
+
+export function useSearchDocuments() {
+  const { identity } = useMockAuth();
+  return useMutation({
+    retry: false,
+    mutationFn: (payload: RAGSearchRequest) => searchDocuments(identity, payload),
   });
 }

@@ -16,6 +16,9 @@ def main() -> None:
         host="0.0.0.0",
         port=8000,
         reload=True,
+        # Only watch backend source so Next.js (.next / node_modules) never triggers watchfiles churn.
+        reload_dirs=["app"],
+        reload_excludes=["**/__pycache__/**", "*.pyc"],
         loop="asyncio",
     )
 

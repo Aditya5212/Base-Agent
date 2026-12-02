@@ -15,6 +15,42 @@ export type ChatResponse = components["schemas"]["ChatResponse"];
 export type ChatMessage = components["schemas"]["ChatMessage"];
 export type ThreadHistoryResponse = components["schemas"]["ThreadHistoryResponse"];
 export type DeleteThreadResponse = components["schemas"]["DeleteThreadResponse"];
+export type ThreadAssetItem = components["schemas"]["ThreadAssetItem"];
+export type ThreadAssetUploadResponse = components["schemas"]["ThreadAssetUploadResponse"];
+export type ThreadDetailsResponse = components["schemas"]["ThreadDetailsResponse"];
+
+export type DocumentUploadResponse = components["schemas"]["DocumentUploadResponse"];
+export type DocumentItemResponse = components["schemas"]["DocumentItemResponse"];
+export type DocumentListResponse = components["schemas"]["DocumentListResponse"];
+export type DocumentDetailResponse = components["schemas"]["DocumentDetailResponse"];
+export type DocumentChunkItem = components["schemas"]["DocumentChunkItem"];
+export type DocumentChunksListResponse = components["schemas"]["DocumentChunksListResponse"];
+export type ReindexDocumentRequest = components["schemas"]["ReindexDocumentRequest"];
+export type ReindexDocumentResponse = components["schemas"]["ReindexDocumentResponse"];
+export type RetryDocumentRequest = components["schemas"]["RetryDocumentRequest"];
+export type DocumentRetryResponse = components["schemas"]["DocumentRetryResponse"];
+export type DeleteDocumentResponse = components["schemas"]["DeleteDocumentResponse"];
+export type KnowledgeBaseStatsResponse = components["schemas"]["KnowledgeBaseStatsResponse"];
+export type RAGSearchRequest = components["schemas"]["RAGSearchRequest"];
+export type RAGSearchChunkResponse = components["schemas"]["RAGSearchChunkResponse"];
+export type RAGSearchResponse = components["schemas"]["RAGSearchResponse"];
+
+export type RagPreset = "balanced" | "high_precision" | "high_recall";
+export type RetrievalMode = "hybrid" | "lightrag" | "multi_query";
+export type RetrievalScope = "global_only" | "thread_only" | "thread_with_global" | "all_user";
+
+export interface RetrievedSourceItem {
+  source_id?: number;
+  document_id?: string | null;
+  chunk_id?: string | null;
+  filename?: string;
+  section?: string | null;
+  preview?: string;
+  content?: string;
+  view_url?: string | null;
+  download_url?: string | null;
+  metadata?: Record<string, unknown>;
+}
 
 export type UserCreate = components["schemas"]["UserCreate"];
 export type UserStats = components["schemas"]["UserStats"];

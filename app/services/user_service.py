@@ -27,33 +27,45 @@ logger = logging.getLogger(__name__)
 
 
 async def get_user_stats(session: AsyncSession, user_id: str) -> UserStats:
-    """Computes entity counts owned by a specific user."""
-    agents_count = await session.scalar(
-        select(func.count(Agent.id)).where(Agent.user_id == user_id)
-    ) or 0
-    workflows_count = await session.scalar(
-        select(func.count(Workflow.id)).where(Workflow.user_id == user_id)
-    ) or 0
-    documents_count = await session.scalar(
-        select(func.count(Document.id)).where(Document.user_id == user_id)
-    ) or 0
-    threads_count = await session.scalar(
-        select(func.count(Thread.id)).where(Thread.user_id == user_id)
-    ) or 0
-    tools_count = await session.scalar(
-        select(func.count(Tool.id)).where(Tool.user_id == user_id)
-    ) or 0
-    schemas_count = await session.scalar(
-        select(func.count(StructuredSchema.id)).where(StructuredSchema.user_id == user_id)
-    ) or 0
+    """Computes entity counts owned by a specific user in a single query."""
+    row = (
+        await session.execute(
+            select(
+                select(func.count(Agent.id))
+                .where(Agent.user_id == user_id)
+                .scalar_subquery()
+                .label("agents_count"),
+                select(func.count(Workflow.id))
+                .where(Workflow.user_id == user_id)
+                .scalar_subquery()
+                .label("workflows_count"),
+                select(func.count(Document.id))
+                .where(Document.user_id == user_id)
+                .scalar_subquery()
+                .label("documents_count"),
+                select(func.count(Thread.id))
+                .where(Thread.user_id == user_id)
+                .scalar_subquery()
+                .label("threads_count"),
+                select(func.count(Tool.id))
+                .where(Tool.user_id == user_id)
+                .scalar_subquery()
+                .label("tools_count"),
+                select(func.count(StructuredSchema.id))
+                .where(StructuredSchema.user_id == user_id)
+                .scalar_subquery()
+                .label("schemas_count"),
+            )
+        )
+    ).one()
 
     return UserStats(
-        agents_count=agents_count,
-        workflows_count=workflows_count,
-        documents_count=documents_count,
-        threads_count=threads_count,
-        tools_count=tools_count,
-        schemas_count=schemas_count,
+        agents_count=row.agents_count or 0,
+        workflows_count=row.workflows_count or 0,
+        documents_count=row.documents_count or 0,
+        threads_count=row.threads_count or 0,
+        tools_count=row.tools_count or 0,
+        schemas_count=row.schemas_count or 0,
     )
 
 

@@ -218,6 +218,21 @@ async function performFetch(url: string, init: RequestInit): Promise<Response> {
   }
 }
 
+async function throwIfErrorResponse(response: Response): Promise<void> {
+  if (response.ok) {
+    return;
+  }
+  const { payload, fallbackText } = await readResponsePayload(response);
+  const parsed = parseFastApiErrors(response.status, payload, fallbackText);
+  throw new ApiError({
+    message: parsed.message,
+    status: response.status,
+    kind: classifyStatus(response.status),
+    validationErrors: parsed.validationErrors,
+    payload,
+  });
+}
+
 export async function apiStreamFetch(path: string, options: ApiFetchOptions): Promise<Response> {
   const headers = new Headers(options.headers);
   if (!headers.has("Accept")) {
@@ -229,19 +244,26 @@ export async function apiStreamFetch(path: string, options: ApiFetchOptions): Pr
   });
 
   const response = await performFetch(url, init);
-  if (!response.ok) {
-    const { payload, fallbackText } = await readResponsePayload(response);
-    const parsed = parseFastApiErrors(response.status, payload, fallbackText);
-    throw new ApiError({
-      message: parsed.message,
-      status: response.status,
-      kind: classifyStatus(response.status),
-      validationErrors: parsed.validationErrors,
-      payload,
-    });
-  }
-
+  await throwIfErrorResponse(response);
   return response;
+}
+
+export async function apiBlobFetch(
+  path: string,
+  options: ApiFetchOptions,
+): Promise<{ blob: Blob; filename: string | null; contentType: string }> {
+  const { url, init } = buildPreparedRequest(path, options);
+  const response = await performFetch(url, init);
+  await throwIfErrorResponse(response);
+
+  const blob = await response.blob();
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const match = disposition.match(/filename="?([^"]+)"?/i);
+  return {
+    blob,
+    filename: match ? match[1] : null,
+    contentType: response.headers.get("content-type") ?? "application/octet-stream",
+  };
 }
 
 export async function apiFetch<T>(path: string, options: ApiFetchOptions): Promise<T> {
