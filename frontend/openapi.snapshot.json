@@ -566,13 +566,309 @@
         }
       }
     },
+    "/api/v1/chat/assets": {
+      "get": {
+        "tags": [
+          "Chat & Memory"
+        ],
+        "summary": "List uploaded media and assets across all user threads",
+        "description": "Retrieves uploaded images/assets owned by the authenticated user across conversations for global selection.",
+        "operationId": "list_user_assets_api_v1_chat_assets_get",
+        "parameters": [
+          {
+            "name": "asset_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional filter ('image' or 'document')",
+              "title": "Asset Type"
+            },
+            "description": "Optional filter ('image' or 'document')"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fallback user ID for query-based tenant scoping",
+              "title": "User Id"
+            },
+            "description": "Fallback user ID for query-based tenant scoping"
+          },
+          {
+            "name": "X-User-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          },
+          {
+            "name": "X-User-Email",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Email"
+            }
+          },
+          {
+            "name": "X-User-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Role"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ThreadAssetItem"
+                  },
+                  "title": "Response List User Assets Api V1 Chat Assets Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/chat/{thread_id}/context": {
+      "put": {
+        "tags": [
+          "Chat & Memory"
+        ],
+        "summary": "Update documents selected into a thread's context",
+        "description": "Persists selected global/library document IDs attached to the conversation thread.",
+        "operationId": "update_thread_context_api_v1_chat__thread_id__context_put",
+        "parameters": [
+          {
+            "name": "thread_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Thread Id"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fallback user ID for query-based tenant scoping",
+              "title": "User Id"
+            },
+            "description": "Fallback user ID for query-based tenant scoping"
+          },
+          {
+            "name": "X-User-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          },
+          {
+            "name": "X-User-Email",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Email"
+            }
+          },
+          {
+            "name": "X-User-Role",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Role"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadContextUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadContextResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/chat/{thread_id}/details": {
       "get": {
         "tags": [
           "Chat & Memory"
         ],
         "summary": "Get conversation thread details and metadata",
-        "description": "Returns thread metadata, title, and all active uploaded assets.",
+        "description": "Returns thread metadata, title, selected context documents, and active uploaded assets.",
         "operationId": "get_thread_details_api_v1_chat__thread_id__details_get",
         "parameters": [
           {
@@ -9654,6 +9950,14 @@
             ],
             "title": "Id",
             "description": "Optional message identifier"
+          },
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/TurnAttachmentItem"
+            },
+            "type": "array",
+            "title": "Attachments",
+            "description": "Uploaded or selected images/documents attached on this message turn"
           }
         },
         "type": "object",
@@ -9831,6 +10135,22 @@
             "type": "array",
             "title": "Images",
             "description": "Optional image URLs, presigned URLs, base64 strings, or R2 keys for multimodal vision input"
+          },
+          "document_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Document Ids",
+            "description": "Optional document IDs (e.g. selected from the global registry) to include in RAG context"
+          },
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/TurnAttachmentItem"
+            },
+            "type": "array",
+            "title": "Attachments",
+            "description": "Optional metadata describing images/documents attached to this turn for history rendering"
           },
           "model": {
             "anyOf": [
@@ -12653,6 +12973,18 @@
             "title": "File Size",
             "description": "File size in bytes"
           },
+          "r2_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "R2 Key",
+            "description": "Cloudflare R2 storage key"
+          },
           "presigned_url": {
             "anyOf": [
               {
@@ -12747,6 +13079,44 @@
         "title": "ThreadAssetUploadResponse",
         "description": "Response returned upon uploading an asset to a thread."
       },
+      "ThreadContextResponse": {
+        "properties": {
+          "thread_id": {
+            "type": "string",
+            "title": "Thread Id",
+            "description": "Thread ID"
+          },
+          "selected_document_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Selected Document Ids",
+            "description": "Active document UUIDs attached to this thread"
+          }
+        },
+        "type": "object",
+        "required": [
+          "thread_id"
+        ],
+        "title": "ThreadContextResponse",
+        "description": "Response reflecting the persisted document context attached to a thread."
+      },
+      "ThreadContextUpdateRequest": {
+        "properties": {
+          "selected_document_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Selected Document Ids",
+            "description": "Ordered list of document UUIDs added to this thread's retrieval context"
+          }
+        },
+        "type": "object",
+        "title": "ThreadContextUpdateRequest",
+        "description": "Request payload for persisting selected global/registry documents into a thread's context."
+      },
       "ThreadDetailsResponse": {
         "properties": {
           "id": {
@@ -12781,6 +13151,14 @@
             "title": "Is Archived",
             "description": "Whether thread is archived",
             "default": false
+          },
+          "selected_document_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Selected Document Ids",
+            "description": "Document UUIDs explicitly added from the global/user library to this thread"
           },
           "assets": {
             "items": {
@@ -13287,6 +13665,111 @@
         "type": "object",
         "title": "ToolUpdate",
         "description": "Request payload for updating an existing tool."
+      },
+      "TurnAttachmentItem": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "image",
+              "document"
+            ],
+            "title": "Kind",
+            "description": "Attachment kind: 'image' or 'document'"
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Id",
+            "description": "Unique client or backend resource ID"
+          },
+          "file_name": {
+            "type": "string",
+            "minLength": 1,
+            "title": "File Name",
+            "description": "Display filename"
+          },
+          "mime_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mime Type",
+            "description": "Optional MIME content type"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url",
+            "description": "Viewable or downloadable URL"
+          },
+          "document_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Id",
+            "description": "Associated Knowledge Document UUID"
+          },
+          "asset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id",
+            "description": "Associated ThreadAsset UUID"
+          },
+          "r2_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "R2 Key",
+            "description": "Cloudflare R2 storage key for refreshing signed URLs"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope",
+            "description": "Origin scope hint (e.g. 'thread', 'global', 'uploaded')"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "id",
+          "file_name"
+        ],
+        "title": "TurnAttachmentItem",
+        "description": "Compact display and resource metadata for an image or document attached to a chat turn."
       },
       "UserCreate": {
         "properties": {

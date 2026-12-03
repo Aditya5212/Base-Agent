@@ -11,6 +11,7 @@
 import React, { useState } from "react";
 import { AlertCircle, Search } from "lucide-react";
 
+import { InfoHint } from "@/components/ui/info-hint";
 import type { RecentThreadEntry } from "@/features/agents/recent-threads";
 import { useSearchDocuments } from "@/lib/api/hooks";
 import type { RagPreset, RetrievalScope } from "@/lib/api/types";
@@ -81,7 +82,13 @@ export function KnowledgeSearchPanel({
   return (
     <section className="space-y-4 rounded-lg border border-slate-200 bg-white p-4">
       <div>
-        <h2 className="text-sm font-semibold text-slate-900">Scoped Hybrid Search Explorer</h2>
+        <div className="flex items-center gap-1.5">
+          <h2 className="text-sm font-semibold text-slate-900">Scoped Hybrid Search Explorer</h2>
+          <InfoHint
+            label="About hybrid search explorer"
+            description="Executes Reciprocal Rank Fusion (RRF) across pgvector semantic embeddings (dense_rank) and PostgreSQL full-text search (sparse_rank) to verify retrieval isolation."
+          />
+        </div>
         <p className="text-xs text-slate-500">
           Directly verify dense vector + FTS RRF chunk ranking across global and thread scopes.
         </p>
@@ -103,9 +110,15 @@ export function KnowledgeSearchPanel({
         </div>
 
         <div className="md:col-span-2">
-          <label htmlFor="kb-search-scope" className="block text-xs font-medium text-slate-700">
-            Retrieval scope
-          </label>
+          <div className="flex items-center gap-1">
+            <label htmlFor="kb-search-scope" className="block text-xs font-medium text-slate-700">
+              Retrieval scope
+            </label>
+            <InfoHint
+              label="Isolation filtering help"
+              description="Global only searches shared docs; Thread only isolates to one chat; Thread + Global boosts active thread chunks (+0.05 RRF); All tenant searches everything you own."
+            />
+          </div>
           <select
             id="kb-search-scope"
             value={scope}
@@ -150,9 +163,15 @@ export function KnowledgeSearchPanel({
         )}
 
         <div className="md:col-span-2">
-          <label htmlFor="kb-search-preset" className="block text-xs font-medium text-slate-700">
-            Preset
-          </label>
+          <div className="flex items-center gap-1">
+            <label htmlFor="kb-search-preset" className="block text-xs font-medium text-slate-700">
+              Preset
+            </label>
+            <InfoHint
+              label="RRF candidate pool options"
+              description="Controls the RRF candidate depth fetched from pgvector and keyword FTS before fusion."
+            />
+          </div>
           <select
             id="kb-search-preset"
             value={preset}
@@ -169,9 +188,16 @@ export function KnowledgeSearchPanel({
 
         <div className="flex items-end gap-2 md:col-span-2">
           <div className="w-20">
-            <label htmlFor="kb-search-topk" className="block text-xs font-medium text-slate-700">
-              Top K
-            </label>
+            <div className="flex items-center gap-1">
+              <label htmlFor="kb-search-topk" className="block text-xs font-medium text-slate-700">
+                Top K
+              </label>
+              <InfoHint
+                label="Chunk return limit details"
+                description="Maximum number of top-ranked chunks returned (1–30)."
+                align="right"
+              />
+            </div>
             <input
               id="kb-search-topk"
               type="number"

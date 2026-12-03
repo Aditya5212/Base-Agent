@@ -33,7 +33,7 @@ from app.schemas.document import (
 )
 from app.schemas.storage import format_bytes
 from app.services.document_loader import convert_to_markdown, load_document
-from app.services.document_processor import process_document_pipeline
+from app.services.document_processor import dispatch_document_processing, process_document_pipeline
 from app.services.r2_storage import r2_storage_service
 from app.services.retriever import hybrid_search
 from app.services.text_splitter import split_markdown_document
@@ -202,39 +202,19 @@ async def upload_document(
             detail="Failed to persist document metadata in database.",
         )
 
-    # Step 3: Dispatch asynchronous pipeline via Taskiq (with BackgroundTasks fallback)
-    dispatched = False
-    try:
-        from app.tasks.document_tasks import process_document_task
-        await process_document_task.kiq(
-            document_id=str(doc_id),
-            r2_key=r2_key,
-            user_id=effective_user_id,
-            file_name=file_name,
-            preset=preset,
-            is_reindex=False,
-            thread_id=thread_id,
-        )
-        dispatched = True
-        logger.info("Dispatched document %s to Taskiq worker queue.", doc_id)
-    except Exception as tq_exc:
-        logger.debug(
-            "Taskiq task dispatch unavailable (%s); using in-process BackgroundTasks fallback.",
-            tq_exc,
-        )
-
-    if not dispatched:
-        background_tasks.add_task(
-            process_document_pipeline,
-            document_id=str(doc_id),
-            r2_key=r2_key,
-            user_id=effective_user_id,
-            file_name=file_name,
-            preset=preset,
-            file_bytes=contents,
-            is_reindex=False,
-            thread_id=thread_id,
-        )
+    # Step 3: Dispatch asynchronous indexing pipeline (Taskiq worker when enabled, else in-process)
+    await dispatch_document_processing(
+        document_id=str(doc_id),
+        r2_key=r2_key,
+        user_id=effective_user_id,
+        file_name=file_name,
+        preset=preset,
+        file_bytes=contents,
+        is_reindex=False,
+        thread_id=thread_id,
+        background_tasks=background_tasks,
+        pipeline_fn=process_document_pipeline,
+    )
 
     return DocumentUploadResponse(
         id=str(doc_id),
@@ -498,39 +478,18 @@ async def _reindex_document_locked(document_id, request, background_tasks, user_
     doc.indexing_config = config
     await db.commit()
 
-    # Dispatch asynchronous re-indexing pipeline via Taskiq (with BackgroundTasks fallback)
-    dispatched = False
-    try:
-        from app.tasks.document_tasks import process_document_task
-        await process_document_task.kiq(
-            document_id=str(doc.id),
-            r2_key=doc.r2_key,
-            user_id=doc.user_id,
-            file_name=doc.file_name,
-            preset=request.preset,
-            is_reindex=True,
-            thread_id=doc.thread_id,
-        )
-        dispatched = True
-        logger.info("Dispatched document %s re-indexing to Taskiq worker queue.", doc.id)
-    except Exception as tq_exc:
-        logger.debug(
-            "Taskiq task dispatch unavailable (%s); using in-process BackgroundTasks fallback.",
-            tq_exc,
-        )
-
-    if not dispatched:
-        background_tasks.add_task(
-            process_document_pipeline,
-            document_id=str(doc.id),
-            r2_key=doc.r2_key,
-            user_id=doc.user_id,
-            file_name=doc.file_name,
-            preset=request.preset,
-            file_bytes=None,
-            is_reindex=True,
-            thread_id=doc.thread_id,
-        )
+    await dispatch_document_processing(
+        document_id=str(doc.id),
+        r2_key=doc.r2_key,
+        user_id=doc.user_id,
+        file_name=doc.file_name,
+        preset=request.preset,
+        file_bytes=None,
+        is_reindex=True,
+        thread_id=doc.thread_id,
+        background_tasks=background_tasks,
+        pipeline_fn=process_document_pipeline,
+    )
 
     return ReindexDocumentResponse(
         document_id=str(doc.id),
@@ -611,38 +570,18 @@ async def _retry_document_locked(document_id, request, background_tasks, user_id
     }
     await db.commit()
 
-    dispatched = False
-    try:
-        from app.tasks.document_tasks import process_document_task
-        await process_document_task.kiq(
-            document_id=str(doc.id),
-            r2_key=doc.r2_key,
-            user_id=doc.user_id,
-            file_name=doc.file_name,
-            preset=target_preset,
-            is_reindex=True,
-            thread_id=doc.thread_id,
-        )
-        dispatched = True
-        logger.info("Dispatched document %s retry to Taskiq worker queue.", doc.id)
-    except Exception as tq_exc:
-        logger.debug(
-            "Taskiq task dispatch unavailable (%s); using in-process BackgroundTasks fallback.",
-            tq_exc,
-        )
-
-    if not dispatched:
-        background_tasks.add_task(
-            process_document_pipeline,
-            document_id=str(doc.id),
-            r2_key=doc.r2_key,
-            user_id=doc.user_id,
-            file_name=doc.file_name,
-            preset=target_preset,
-            file_bytes=None,
-            is_reindex=True,
-            thread_id=doc.thread_id,
-        )
+    await dispatch_document_processing(
+        document_id=str(doc.id),
+        r2_key=doc.r2_key,
+        user_id=doc.user_id,
+        file_name=doc.file_name,
+        preset=target_preset,
+        file_bytes=None,
+        is_reindex=True,
+        thread_id=doc.thread_id,
+        background_tasks=background_tasks,
+        pipeline_fn=process_document_pipeline,
+    )
 
     return DocumentRetryResponse(
         document_id=str(doc.id),

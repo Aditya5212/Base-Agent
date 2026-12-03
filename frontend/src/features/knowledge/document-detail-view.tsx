@@ -17,6 +17,7 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  Eye,
   FileText,
   RefreshCw,
   RotateCcw,
@@ -28,6 +29,7 @@ import {
 import { AppShell } from "@/components/layout/app-shell";
 import { StatusBadge } from "@/components/layout/status-badge";
 import { useLiveAnnouncer } from "@/components/providers";
+import { InfoHint } from "@/components/ui/info-hint";
 import { useMockAuth } from "@/features/auth/mock-auth-context";
 import { downloadDocumentBlob } from "@/lib/api/endpoints";
 import {
@@ -43,6 +45,8 @@ import {
   buildDocumentInspectHref,
   formatDateTime,
   getDocumentStatusTone,
+  normalizeRagPreset,
+  openBrowserBlobPreview,
   RAG_PRESETS,
   sanitizeReturnToPath,
   triggerBrowserBlobDownload,
@@ -175,10 +179,12 @@ function DocumentInspectorBody({
 
   const [chunkOffset, setChunkOffset] = useState(0);
   const [chunkFilter, setChunkFilter] = useState("");
-  const [reindexPreset, setReindexPreset] = useState<RagPreset>("balanced");
+  const [reindexPresetOverride, setReindexPresetOverride] = useState<RagPreset | null>(null);
+  const [reindexGraphOverride, setReindexGraphOverride] = useState<boolean | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [isPreviewing, setIsPreviewing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const detailQuery = useDocumentDetail(documentId);
@@ -200,6 +206,11 @@ function DocumentInspectorBody({
   }, [highlightedChunkId, chunksQuery.data?.chunks]);
 
   const doc = detailQuery.data;
+  const docPresetConfig = normalizeRagPreset(doc?.indexing_config?.preset);
+  const docGraphConfig = Boolean(doc?.indexing_config?.index_graph);
+  const reindexPreset = reindexPresetOverride ?? docPresetConfig;
+  const reindexIndexGraph = reindexGraphOverride ?? docGraphConfig;
+  const providerStatusEntries = Object.entries(doc?.provider_status ?? {});
 
   const handleDownload = async () => {
     if (!doc || isDownloading) return;
@@ -218,12 +229,35 @@ function DocumentInspectorBody({
     }
   };
 
+  const handlePreview = async () => {
+    if (!doc || isPreviewing) return;
+    setActionError(null);
+    setIsPreviewing(true);
+    try {
+      const { blob } = await downloadDocumentBlob(identity, doc.id, true);
+      openBrowserBlobPreview(blob);
+      announce(`Opened inline preview for ${doc.file_name}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Preview failed.";
+      setActionError(msg);
+      announce(`Preview failed: ${msg}`);
+    } finally {
+      setIsPreviewing(false);
+    }
+  };
+
   const handleRetry = async () => {
     if (!doc) return;
     setActionError(null);
     setActionSuccess(null);
     try {
-      const res = await retryMutation.mutateAsync({ documentId: doc.id });
+      const res = await retryMutation.mutateAsync({
+        documentId: doc.id,
+        payload: {
+          preset: reindexPreset,
+          index_graph: reindexIndexGraph,
+        },
+      });
       setActionSuccess(`Retrying ingestion (${res.status}).`);
       announce(`Retrying document ${doc.file_name}.`);
     } catch (err) {
@@ -240,9 +274,14 @@ function DocumentInspectorBody({
     try {
       const res = await reindexMutation.mutateAsync({
         documentId: doc.id,
-        payload: { preset: reindexPreset },
+        payload: {
+          preset: reindexPreset,
+          index_graph: reindexIndexGraph,
+        },
       });
-      setActionSuccess(`Re-indexing queued with preset '${res.preset}'.`);
+      setActionSuccess(
+        `Re-indexing queued with preset '${res.preset}'${reindexIndexGraph ? " + LightRAG graph" : ""}.`,
+      );
       announce(`Queued reindex for ${doc.file_name}.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Reindex failed.";
@@ -309,6 +348,16 @@ function DocumentInspectorBody({
                   aria-hidden="true"
                 />
                 <span>Refresh URL &amp; status</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handlePreview()}
+                disabled={isPreviewing}
+                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{isPreviewing ? "Opening..." : "Preview"}</span>
               </button>
 
               <button
@@ -445,6 +494,32 @@ function DocumentInspectorBody({
                 )}
               </div>
 
+              {(providerStatusEntries.length > 0 || Object.keys(doc.indexing_config ?? {}).length > 0) && (
+                <div className="flex flex-wrap items-center gap-2 border-t border-slate-200/80 pt-2.5 text-[11px] text-slate-600">
+                  <span className="inline-flex items-center gap-1 font-medium text-slate-700">
+                    <span>Indexing config &amp; engines:</span>
+                    <InfoHint
+                      label="About indexing engines"
+                      description="Shows active chunk preset, whether LightRAG graph extraction ran, and individual provider statuses (hybrid pgvector+FTS vs optional lightrag)."
+                    />
+                  </span>
+                  <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono">
+                    preset: {docPresetConfig}
+                  </span>
+                  <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono">
+                    graph: {docGraphConfig ? "enabled" : "off"}
+                  </span>
+                  {providerStatusEntries.map(([provider, providerState]) => (
+                    <span
+                      key={provider}
+                      className="rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-indigo-800"
+                    >
+                      {provider}: {String(providerState)}
+                    </span>
+                  ))}
+                </div>
+              )}
+
               {doc.error_message && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-red-900">
                   <span>Error: {doc.error_message}</span>
@@ -468,7 +543,7 @@ function DocumentInspectorBody({
                   <select
                     id="detail-reindex-preset"
                     value={reindexPreset}
-                    onChange={(e) => setReindexPreset(e.target.value as RagPreset)}
+                    onChange={(e) => setReindexPresetOverride(e.target.value as RagPreset)}
                     className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800"
                   >
                     {RAG_PRESETS.map((opt) => (
@@ -477,6 +552,21 @@ function DocumentInspectorBody({
                       </option>
                     ))}
                   </select>
+                  <div className="inline-flex items-center gap-1">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={reindexIndexGraph}
+                        onChange={(e) => setReindexGraphOverride(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                      />
+                      <span>Graph index</span>
+                    </label>
+                    <InfoHint
+                      label="About reindex graph option"
+                      description="Enable to extract LightRAG knowledge graph entities & relations during re-indexing, or uncheck to purge graph data and keep hybrid vector + keyword search only."
+                    />
+                  </div>
                   <button
                     type="button"
                     onClick={() => void handleReindex()}
@@ -486,6 +576,10 @@ function DocumentInspectorBody({
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>{reindexMutation.isPending ? "Re-indexing..." : "Reindex"}</span>
                   </button>
+                  <InfoHint
+                    label="About reindexing"
+                    description="Downloads the stored source file from R2, clears previous chunks, and re-chunks + re-embeds in the background with the selected preset and graph option."
+                  />
                 </div>
 
                 {!confirmDelete ? (

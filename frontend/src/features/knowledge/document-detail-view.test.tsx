@@ -45,8 +45,26 @@ function renderDetail(props: Partial<React.ComponentProps<typeof DocumentDetailV
 describe("DocumentDetailView", () => {
   it("renders metadata, chunks, cited highlight, keyword filter, and returnTo back link", async () => {
     let downloadSignCount = 0;
+    let reindexBody: Record<string, unknown> | null = null;
+    let inlinePreviewRequested = false;
 
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    if (!URL.createObjectURL) {
+      Object.defineProperty(URL, "createObjectURL", {
+        writable: true,
+        value: vi.fn(() => "blob:preview-1"),
+      });
+    } else {
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:preview-1");
+    }
+    if (!URL.revokeObjectURL) {
+      Object.defineProperty(URL, "revokeObjectURL", {
+        writable: true,
+        value: vi.fn(),
+      });
+    }
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.endsWith("/ping")) return jsonResponse({ status: "pong" });
       if (url.endsWith("/health")) {
@@ -95,13 +113,34 @@ describe("DocumentDetailView", () => {
           formatted_size: "2.00 KB",
           status: "INDEXED",
           error_message: null,
-          indexing_config: { preset: "balanced" },
-          provider_status: {},
+          indexing_config: { preset: "balanced", index_graph: false },
+          provider_status: { hybrid: "INDEXED", lightrag: "SKIPPED" },
           chunks_count: 2,
           r2_key: "documents/ui-demo/threads/thread-a/doc-123_handbook.md",
           download_url: `https://r2.example/signed-${downloadSignCount}`,
           created_at: "2026-12-01T10:00:00Z",
           updated_at: "2026-12-01T10:01:00Z",
+        });
+      }
+      if (url.endsWith("/documents/doc-123/reindex") && init?.method === "POST") {
+        reindexBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return jsonResponse({
+          document_id: "doc-123",
+          thread_id: "thread-a",
+          file_name: "handbook.md",
+          previous_chunks: 2,
+          new_chunks: 0,
+          preset: String(reindexBody.preset ?? "balanced"),
+          status: "PARSING",
+          error_message: null,
+          message: "Queued reindex",
+        }, 202);
+      }
+      if (url.includes("/documents/doc-123/download?inline=true")) {
+        inlinePreviewRequested = true;
+        return new Response("hello preview", {
+          status: 200,
+          headers: { "content-type": "text/markdown" },
         });
       }
       return jsonResponse({}, 404);
@@ -137,5 +176,17 @@ describe("DocumentDetailView", () => {
     expect(
       screen.getByText("Returns are accepted within 30 days with receipt."),
     ).toBeInTheDocument();
+
+    // Provider status & inline preview (?inline=true) + reindex graph option
+    expect(screen.getByText("hybrid: INDEXED")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    await vi.waitFor(() => expect(inlinePreviewRequested).toBe(true));
+    expect(openSpy).toHaveBeenCalled();
+
+    await user.selectOptions(screen.getByLabelText("Reindex preset:"), "high_precision");
+    await user.click(screen.getByLabelText("Graph index"));
+    await user.click(screen.getByRole("button", { name: "Reindex" }));
+    await vi.waitFor(() => expect(reindexBody).not.toBeNull());
+    expect(reindexBody).toEqual({ preset: "high_precision", index_graph: true });
   });
 });

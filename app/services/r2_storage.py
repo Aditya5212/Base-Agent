@@ -75,7 +75,12 @@ class R2StorageService:
             endpoint_url=self.endpoint_url,
             aws_access_key_id=self.access_key,
             aws_secret_access_key=self.secret_key,
-            config=Config(signature_version="s3v4"),
+            # Disable automatic CRC32 aws-chunked trailers introduced in botocore 1.36+ that R2 rejects.
+            config=Config(
+                signature_version="s3v4",
+                request_checksum_calculation="when_required",
+                response_checksum_validation="when_required",
+            ),
             region_name=self.region_name,
         )
         if not isinstance(client_context, AbstractAsyncContextManager):

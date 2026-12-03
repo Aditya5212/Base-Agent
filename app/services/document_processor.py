@@ -4,10 +4,11 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import uuid
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from sqlalchemy import delete, func, select, text
 
+from app.core.config import settings
 from app.core.database import async_session_factory
 from app.core.rag_config import get_rag_config
 from app.models.document import Document, DocumentChunk, DocumentStatus
@@ -209,10 +210,79 @@ async def _update_document_status(document_id, status, error_message=None):
         logger.exception("Could not persist document failure status for %s", document_id)
 
 
-def _recovery_done(task):
+def _recovery_done(task: asyncio.Task[Any]) -> None:
     _recovery_tasks.discard(task)
     if not task.cancelled() and task.exception():
-        logger.error("Recovered document task failed: %s", task.exception())
+        logger.error("Background document task failed: %s", task.exception())
+
+
+async def dispatch_document_processing(
+    *,
+    document_id: str,
+    r2_key: str,
+    user_id: str,
+    file_name: str,
+    preset: str = "balanced",
+    is_reindex: bool = False,
+    thread_id: str | None = None,
+    file_bytes: bytes | None = None,
+    background_tasks: Any | None = None,
+    pipeline_fn: Any | None = None,
+) -> str:
+    """Dispatches document indexing to Taskiq when an external worker is enabled, else in-process.
+
+    Returns the selected backend target ('taskiq', 'background_tasks', or 'asyncio_task').
+    """
+    target_fn = pipeline_fn or process_document_pipeline
+    if settings.USE_TASKIQ_WORKER:
+        try:
+            from app.tasks.document_tasks import process_document_task
+            await process_document_task.kiq(
+                document_id=document_id,
+                r2_key=r2_key,
+                user_id=user_id,
+                file_name=file_name,
+                preset=preset,
+                is_reindex=is_reindex,
+                thread_id=thread_id,
+            )
+            logger.info("Dispatched document %s to Taskiq worker queue.", document_id)
+            return "taskiq"
+        except Exception as tq_exc:
+            logger.debug(
+                "Taskiq task dispatch unavailable (%s); falling back to in-process execution.",
+                tq_exc,
+            )
+
+    if background_tasks is not None:
+        background_tasks.add_task(
+            target_fn,
+            document_id=document_id,
+            r2_key=r2_key,
+            user_id=user_id,
+            file_name=file_name,
+            preset=preset,
+            file_bytes=file_bytes,
+            is_reindex=is_reindex,
+            thread_id=thread_id,
+        )
+        return "background_tasks"
+
+    task = asyncio.create_task(
+        target_fn(
+            document_id=document_id,
+            r2_key=r2_key,
+            user_id=user_id,
+            file_name=file_name,
+            preset=preset,
+            file_bytes=file_bytes,
+            is_reindex=is_reindex,
+            thread_id=thread_id,
+        )
+    )
+    _recovery_tasks.add(task)
+    task.add_done_callback(_recovery_done)
+    return "asyncio_task"
 
 
 async def recover_stuck_documents(stuck_threshold_seconds: int = 300) -> list[str]:
@@ -250,13 +320,7 @@ async def recover_stuck_documents(stuck_threshold_seconds: int = 300) -> list[st
                         "thread_id": doc.thread_id,
                     }
                     await session.commit()
-            try:
-                from app.tasks.document_tasks import process_document_task
-                await process_document_task.kiq(**args)
-            except Exception:
-                task = asyncio.create_task(process_document_pipeline(**args))
-                _recovery_tasks.add(task)
-                task.add_done_callback(_recovery_done)
+            await dispatch_document_processing(**args)
             recovered.append(str(doc_id))
         except Exception:
             logger.exception("Recovery failed for document %s", doc_id)

@@ -251,11 +251,12 @@ class ToolRegistry:
         tool_names: list[str],
         db: AsyncSession | None = None,
         thread_id: str | None = None,
+        selected_document_ids: list[str] | None = None,
     ) -> list[BaseTool]:
         """Resolves tool names/IDs into executable LangChain BaseTool instances.
 
         Supports:
-        - RAG research tools: 'hybrid_document_search', 'graph_rag_search', 'multi_query_search', 'all_rag_tools'
+        - RAG research tools: 'hybrid_document_search', 'graph_rag_search', 'multi_query_search', 'read_document_chunks', 'all_rag_tools'
         - Standard built-in tools: 'calculator'
         - Custom user-created tools stored in database
         """
@@ -263,14 +264,24 @@ class ToolRegistry:
             return []
 
         resolved: list[BaseTool] = []
-        rag_tools_map = get_user_rag_tool_map(user_id=user_id, thread_id=thread_id)
+        rag_tools_map = get_user_rag_tool_map(
+            user_id=user_id,
+            thread_id=thread_id,
+            selected_document_ids=selected_document_ids,
+        )
         db_tool_names_or_ids: list[str] = []
         found_identifiers: set[str] = set()
 
         for name in tool_names:
             normalized = name.lower().strip()
             if normalized == "all_rag_tools":
-                resolved.extend(get_user_rag_tools(user_id=user_id, thread_id=thread_id))
+                resolved.extend(
+                    get_user_rag_tools(
+                        user_id=user_id,
+                        thread_id=thread_id,
+                        selected_document_ids=selected_document_ids,
+                    )
+                )
             elif normalized in rag_tools_map:
                 resolved.append(rag_tools_map[normalized])
             elif normalized in ("calculator", "calc", "math"):

@@ -33,7 +33,11 @@ from app.services.multi_query import multi_query_hybrid_search
 from app.services.r2_storage import r2_storage_service
 from app.services.retrieval_service import query_graph_rag_dual_layer
 from app.services.retriever import hybrid_search
-from app.services.thread_service import format_thread_assets_context, get_thread_assets_with_signed_urls
+from app.services.thread_service import (
+    format_thread_assets_context,
+    get_thread_assets_with_signed_urls,
+    get_thread_selected_document_ids,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,29 +69,39 @@ class AgentState(TypedDict, total=False):
     knowledge_base_context: str | None
 
 
-async def get_user_knowledge_base_context(user_id: str, thread_id: str | None = None) -> str:
+async def get_user_knowledge_base_context(
+    user_id: str,
+    thread_id: str | None = None,
+    selected_document_ids: list[str] | None = None,
+) -> str:
     """Queries user's indexed documents and formats an informative context string for the LLM."""
     try:
         from app.core.database import AsyncSessionLocal
         from app.models.document import Document, DocumentStatus
         from app.schemas.storage import format_bytes
         from sqlalchemy import or_, select
+        import uuid
+
+        selected_uuids: list[uuid.UUID] = []
+        for raw_id in selected_document_ids or []:
+            try:
+                selected_uuids.append(uuid.UUID(str(raw_id).strip()))
+            except ValueError:
+                continue
 
         async with AsyncSessionLocal() as session:
+            scope_parts: list[Any] = [Document.thread_id.is_(None)]
             if thread_id:
-                conditions = or_(
-                    Document.thread_id == thread_id,
-                    Document.thread_id.is_(None),
-                )
-            else:
-                conditions = Document.thread_id.is_(None)
+                scope_parts.append(Document.thread_id == thread_id)
+            if selected_uuids:
+                scope_parts.append(Document.id.in_(selected_uuids))
 
             stmt = (
                 select(Document)
                 .where(
                     Document.user_id == user_id,
                     Document.status == DocumentStatus.INDEXED,
-                    conditions,
+                    or_(*scope_parts),
                 )
                 .order_by(Document.created_at.desc())
                 .limit(50)
@@ -97,25 +111,34 @@ async def get_user_knowledge_base_context(user_id: str, thread_id: str | None = 
             if not docs:
                 return ""
 
-            thread_docs = [d for d in docs if d.thread_id == thread_id] if thread_id else []
-            global_docs = [d for d in docs if not d.thread_id]
+            selected_str_set = {str(u) for u in selected_uuids}
+            selected_docs = [d for d in docs if str(d.id) in selected_str_set]
+            thread_docs = [d for d in docs if d.thread_id == thread_id and str(d.id) not in selected_str_set] if thread_id else []
+            global_docs = [d for d in docs if not d.thread_id and str(d.id) not in selected_str_set]
 
             lines = ["=== Available Knowledge Base Documents ==="]
+            if selected_docs:
+                lines.append("Documents explicitly selected/added to this conversation context:")
+                for d in selected_docs:
+                    size_str = format_bytes(d.file_size) if d.file_size else ""
+                    lines.append(f'- [Selected Context Document] "{d.file_name}" ({size_str} | document_id={d.id})')
+
             if thread_docs:
                 lines.append("Documents uploaded to this conversation thread:")
                 for d in thread_docs:
                     size_str = format_bytes(d.file_size) if d.file_size else ""
-                    lines.append(f'- [Thread Document] "{d.file_name}" ({size_str})')
+                    lines.append(f'- [Thread Document] "{d.file_name}" ({size_str} | document_id={d.id})')
 
             if global_docs:
                 lines.append("Documents in user's global knowledge base:")
                 for d in global_docs:
                     size_str = format_bytes(d.file_size) if d.file_size else ""
-                    lines.append(f'- [Global Document] "{d.file_name}" ({size_str})')
+                    lines.append(f'- [Global Document] "{d.file_name}" ({size_str} | document_id={d.id})')
 
             lines.append(
-                "You have access to RAG research tools (e.g. `hybrid_document_search`, `graph_rag_search`, `multi_query_search`). "
-                "Use these tools whenever the user asks questions, references their documents, or requests analysis related to these files."
+                "You have access to RAG research tools (e.g. `hybrid_document_search`, `multi_query_search`, and `read_document_chunks`). "
+                "Use `hybrid_document_search` for targeted searches and `read_document_chunks(document_id=..., start_chunk=0, limit=10)` "
+                "to explore or read a document sequentially across its chunks."
             )
             lines.append("==========================================")
             return "\n".join(lines)
@@ -145,14 +168,29 @@ async def retrieve_node(state: AgentState, config: RunnableConfig) -> dict[str, 
             logger.warning("Could not fetch thread assets for thread %s: %s", thread_id, exc)
 
     use_rag = configurable.get("use_rag", False)
+    selected_document_ids: list[str] = [
+        str(doc_id).strip()
+        for doc_id in (configurable.get("selected_document_ids") or [])
+        if str(doc_id).strip()
+    ]
+    if thread_id and not selected_document_ids:
+        try:
+            selected_document_ids = await get_thread_selected_document_ids(thread_id)
+        except Exception as exc:
+            logger.warning("Could not load selected document IDs for thread %s: %s", thread_id, exc)
+
     has_rag_tools = any(
-        t.enabled and t.tool_id in {"hybrid_document_search", "graph_rag_search", "multi_query_search", "all_rag_tools"}
+        t.enabled and t.tool_id in {"hybrid_document_search", "graph_rag_search", "multi_query_search", "read_document_chunks", "all_rag_tools"}
         for t in agent_config.tools
     )
 
     # 2. Fetch user knowledge base document inventory only when RAG or RAG tools are enabled
     kb_context = (
-        await get_user_knowledge_base_context(user_id, thread_id=thread_id)
+        await get_user_knowledge_base_context(
+            user_id,
+            thread_id=thread_id,
+            selected_document_ids=selected_document_ids,
+        )
         if (use_rag or has_rag_tools)
         else ""
     )
@@ -273,6 +311,7 @@ async def retrieve_node(state: AgentState, config: RunnableConfig) -> dict[str, 
                 preset=preset,
                 top_k_final=selected_provider.top_k,
                 thread_id=thread_id,
+                selected_document_ids=selected_document_ids or None,
             )
         else:
             # Search documents with thread-aware scoping
@@ -281,6 +320,7 @@ async def retrieve_node(state: AgentState, config: RunnableConfig) -> dict[str, 
                 config=rag_cfg,
                 filter_dict={"user_id": user_id},
                 thread_id=thread_id,
+                selected_document_ids=selected_document_ids or None,
             )
     except Exception as exc:
         logger.error("Error during RAG retrieval in retrieve_node: %s", exc, exc_info=True)
@@ -490,9 +530,111 @@ def get_agent_graph(checkpointer: BaseCheckpointSaver | None = None) -> Compiled
     return _graph_cache[cache_key]
 
 
+async def _is_r2_key_authorized(r2_key: str, user_id: str, thread_id: str | None = None) -> bool:
+    """Validates path safety and tenant/asset ownership for an R2 object key."""
+    if ".." in r2_key or "\\" in r2_key or r2_key.startswith(("/", "\\")):
+        raise ValueError(f"Invalid image key: path traversal sequences are forbidden in '{r2_key}'")
+
+    if (
+        user_id == "root"
+        or r2_key.startswith(f"users/{user_id}/")
+        or (bool(thread_id) and r2_key.startswith(f"threads/{thread_id}/"))
+    ):
+        return True
+
+    try:
+        from sqlalchemy import or_, select
+        from app.core.database import AsyncSessionLocal
+        from app.models.thread import ThreadAsset
+
+        filters = [ThreadAsset.user_id == user_id]
+        if thread_id:
+            filters.append(ThreadAsset.thread_id == thread_id)
+        async with AsyncSessionLocal() as session:
+            res = await session.execute(
+                select(ThreadAsset.id).where(
+                    ThreadAsset.r2_key == r2_key,
+                    or_(*filters),
+                ).limit(1)
+            )
+            return res.scalar_one_or_none() is not None
+    except Exception as check_exc:
+        logger.warning("Failed checking thread assets for key '%s': %s", r2_key, check_exc)
+        return False
+
+
+async def _normalize_turn_attachments(
+    attachments: list[Any] | None,
+    images: list[str] | None,
+    user_id: str = "root",
+    thread_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Normalizes and authorizes per-turn document/image attachment metadata for checkpoint persistence."""
+    normalized: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
+
+    for item in attachments or []:
+        raw = item.model_dump() if hasattr(item, "model_dump") else dict(item)
+        kind = "image" if raw.get("kind") == "image" else "document"
+        file_name = str(raw.get("file_name") or "").strip()
+        if not file_name:
+            continue
+        item_id = str(raw.get("id") or raw.get("document_id") or raw.get("asset_id") or file_name)
+        r2_key = str(raw.get("r2_key") or "").strip() or None
+        if r2_key and not await _is_r2_key_authorized(r2_key, user_id=user_id, thread_id=thread_id):
+            raise ValueError(f"Access denied: storage key '{r2_key}' is not authorized for user '{user_id}'")
+
+        url = str(raw.get("url") or "").strip() or None
+        doc_id = str(raw.get("document_id") or "").strip() or None
+        asset_id = str(raw.get("asset_id") or "").strip() or None
+        mime_type = str(raw.get("mime_type") or "").strip() or None
+        scope = str(raw.get("scope") or "").strip() or None
+
+        if kind == "document" and doc_id and not url:
+            url = f"/api/v1/documents/{doc_id}/download?inline=true"
+
+        ref_key = r2_key or doc_id or asset_id or url or item_id
+        if ref_key:
+            seen_refs.add(ref_key)
+        if url:
+            seen_refs.add(url)
+
+        normalized.append({
+            "kind": kind,
+            "id": item_id,
+            "file_name": file_name,
+            "mime_type": mime_type,
+            "url": url,
+            "document_id": doc_id,
+            "asset_id": asset_id,
+            "r2_key": r2_key,
+            "scope": scope,
+        })
+
+    for idx, img in enumerate(images or []):
+        if img in seen_refs:
+            continue
+        is_external = img.startswith(("http://", "https://", "data:"))
+        file_name = "Attached image" if img.startswith("data:") else (img.split("?")[0].rsplit("/", 1)[-1] or f"image-{idx + 1}")
+        normalized.append({
+            "kind": "image",
+            "id": f"img-{idx + 1}",
+            "file_name": file_name,
+            "mime_type": None,
+            "url": img if is_external else None,
+            "document_id": None,
+            "asset_id": None,
+            "r2_key": None if is_external else img,
+            "scope": "turn",
+        })
+
+    return normalized
+
+
 async def _build_human_message(
     message: str,
     images: list[str] | None = None,
+    attachments: list[Any] | None = None,
     user_id: str = "root",
     thread_id: str | None = None,
 ) -> HumanMessage:
@@ -500,9 +642,18 @@ async def _build_human_message(
 
     Validates that any raw R2 keys prevent path traversal and are strictly authorized for
     the specified user_id or thread_id before minting presigned URLs for LLM multimodal ingestion.
+    Also persists compact per-turn document/image metadata in additional_kwargs for UI history.
     """
+    turn_attachments = await _normalize_turn_attachments(
+        attachments=attachments,
+        images=images,
+        user_id=user_id,
+        thread_id=thread_id,
+    )
+    msg_kwargs: dict[str, Any] = {"turn_attachments": turn_attachments} if turn_attachments else {}
+
     if not images:
-        return HumanMessage(content=message)
+        return HumanMessage(content=message, additional_kwargs=msg_kwargs)
 
     content: list[str | dict[Any, Any]] = [{"type": "text", "text": message}]
     for img in images:
@@ -510,34 +661,7 @@ async def _build_human_message(
             content.append({"type": "image_url", "image_url": {"url": img}})
             continue
 
-        # Prevent path traversal and malformed keys
-        if ".." in img or "\\" in img or img.startswith(("/", "\\")):
-            raise ValueError(f"Invalid image key: path traversal sequences are forbidden in '{img}'")
-
-        # Authorization check:
-        # 1. Admin/root user can access storage keys
-        # 2. Key is scoped to this user: users/{user_id}/...
-        # 3. Key is scoped to this thread: threads/{thread_id}/...
-        is_authorized = (
-            user_id == "root"
-            or img.startswith(f"users/{user_id}/")
-            or (bool(thread_id) and img.startswith(f"threads/{thread_id}/"))
-        )
-
-        # 4. If not matched by prefix, check if key is an active registered asset in this thread
-        if not is_authorized and thread_id:
-            try:
-                from app.core.database import AsyncSessionLocal
-                from app.services.thread_service import get_thread_assets
-
-                async with AsyncSessionLocal() as session:
-                    assets = await get_thread_assets(session, thread_id)
-                    if any(a.r2_key == img for a in assets):
-                        is_authorized = True
-            except Exception as check_exc:
-                logger.warning("Failed checking thread assets for key '%s': %s", img, check_exc)
-
-        if not is_authorized:
+        if not await _is_r2_key_authorized(img, user_id=user_id, thread_id=thread_id):
             raise ValueError(f"Access denied: storage key '{img}' is not authorized for user '{user_id}'")
 
         try:
@@ -547,7 +671,7 @@ async def _build_human_message(
 
         content.append({"type": "image_url", "image_url": {"url": url}})
 
-    return HumanMessage(content=content)
+    return HumanMessage(content=content, additional_kwargs=msg_kwargs)
 
 
 async def execute_agent(
@@ -555,6 +679,8 @@ async def execute_agent(
     thread_id: str,
     user_id: str = "root",
     images: list[str] | None = None,
+    document_ids: list[str] | None = None,
+    attachments: list[Any] | None = None,
     model: str | None = None,
     use_rag: bool = False,
     rag_preset: str | RAGPreset | None = None,
@@ -605,12 +731,14 @@ async def execute_agent(
             "retrieval_mode": retrieval_mode,
             "agent_id": agent_id,
             "agent_config": norm_cfg,
+            "selected_document_ids": document_ids or [],
         }
     }
 
     human_msg = await _build_human_message(
         message=message,
         images=images,
+        attachments=attachments,
         user_id=user_id,
         thread_id=thread_id,
     )
@@ -630,6 +758,8 @@ async def stream_agent_events(
     thread_id: str,
     user_id: str = "root",
     images: list[str] | None = None,
+    document_ids: list[str] | None = None,
+    attachments: list[Any] | None = None,
     model: str | None = None,
     use_rag: bool = False,
     rag_preset: str | RAGPreset | None = None,
@@ -666,6 +796,7 @@ async def stream_agent_events(
         try:
             result, resolved_model = await execute_agent(
                 message=message, thread_id=thread_id, user_id=user_id, images=images,
+                document_ids=document_ids, attachments=attachments,
                 model=model, use_rag=use_rag, rag_preset=rag_preset,
                 retrieval_mode=retrieval_mode, agent_id=agent_id,
                 agent_config=cfg, checkpointer=checkpointer,
@@ -700,12 +831,14 @@ async def stream_agent_events(
             "retrieval_mode": retrieval_mode,
             "agent_id": agent_id,
             "agent_config": norm_cfg,
+            "selected_document_ids": document_ids or [],
         }
     }
 
     human_msg = await _build_human_message(
         message=message,
         images=images,
+        attachments=attachments,
         user_id=user_id,
         thread_id=thread_id,
     )

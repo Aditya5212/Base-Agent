@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     API_V1_STR: str = "/api/v1"
     ENVIRONMENT: str = "development"  # development, staging, production
     DEBUG: bool = False
+    USE_TASKIQ_WORKER: bool = False  # Enable when a separate Taskiq worker consumes document_tasks
 
     # Security & CORS
     CORS_ORIGINS: list[str] = [

@@ -92,16 +92,18 @@ describe("KnowledgeLibraryView", () => {
     const user = userEvent.setup();
     renderKnowledgeLibrary();
 
-    expect(await screen.findByText("global-guide.md")).toBeInTheDocument();
-    expect(requestedUrls.some((u) => u.includes("/documents?") && u.includes("thread_id=global"))).toBe(
-      true,
-    );
-
-    await user.click(screen.getByRole("tab", { name: "All tenant docs" }));
+    // Default "All documents" tab omits thread_id filter and shows all owned docs
     expect(await screen.findByText("thread-notes.md")).toBeInTheDocument();
     expect(
       requestedUrls.some((u) => u.includes("/documents?") && !u.includes("thread_id=")),
     ).toBe(true);
+
+    // Switching to "Global library" passes explicit thread_id=global
+    await user.click(screen.getByRole("tab", { name: "Global library" }));
+    expect(await screen.findByText("global-guide.md")).toBeInTheDocument();
+    expect(requestedUrls.some((u) => u.includes("/documents?") && u.includes("thread_id=global"))).toBe(
+      true,
+    );
   });
 
   it("uploads FormData cleanly, retries FAILED documents, and surfaces 409 lock conflicts", async () => {
@@ -192,6 +194,14 @@ describe("KnowledgeLibraryView", () => {
     renderKnowledgeLibrary();
 
     expect(await screen.findByText("Worker crashed")).toBeInTheDocument();
+
+    // Contextual info popover explains LightRAG graph indexing
+    await user.click(
+      screen.getByRole("button", { name: "LightRAG extraction details" }),
+    );
+    expect(screen.getByRole("tooltip")).toHaveTextContent(
+      /LightRAG knowledge graph/i,
+    );
 
     // Multipart FormData upload preserves browser boundary (no explicit Content-Type header)
     const fileInput = screen.getByLabelText("Document file");

@@ -20,8 +20,14 @@ import {
   BookOpen,
   Bot,
   ExternalLink,
+  FileText,
+  FileUp,
+  Globe,
   History,
+  ImagePlus,
   MessageSquarePlus,
+  Paperclip,
+  Plus,
   RefreshCw,
   Send,
   SlidersHorizontal,
@@ -34,25 +40,36 @@ import {
 import { AppShell } from "@/components/layout/app-shell";
 import { StatusBadge } from "@/components/layout/status-badge";
 import { useLiveAnnouncer } from "@/components/providers";
+import { InfoHint } from "@/components/ui/info-hint";
 import { useMockAuth } from "@/features/auth/mock-auth-context";
 import {
   buildDocumentInspectHref,
   RAG_PRESETS,
   RETRIEVAL_MODES,
+  validateDocumentFile,
+  validateThreadAssetFile,
 } from "@/features/knowledge/knowledge-helpers";
 import { fetchThreadHistory } from "@/lib/api/endpoints";
 import {
   queryKeys,
   useAgent,
   useDeleteThread,
+  useDocumentsList,
   useSendChat,
+  useThreadDetails,
   useThreadHistory,
+  useUpdateThreadContext,
+  useUploadDocument,
+  useUploadThreadAsset,
 } from "@/lib/api/hooks";
 import type {
   ChatMessage,
+  DocumentItemResponse,
   RagPreset,
   RetrievalMode,
   RetrievedSourceItem,
+  ThreadAssetItem,
+  TurnAttachmentItem,
 } from "@/lib/api/types";
 
 import { ConfigureAgentPanel } from "./configure-agent-panel";
@@ -72,6 +89,7 @@ type TransportMode = "stream" | "sync";
 type RightPanelKind = "threads" | "configure" | "knowledge" | null;
 
 const BOTTOM_PIN_THRESHOLD_PX = 80;
+const PLAYGROUND_DOCS_LIMIT = 50; // Max indexed documents loaded into context chip lookup
 
 // ---- Types ---------------------------------------------------------------
 
@@ -86,7 +104,21 @@ interface PendingTurnState {
   reasoningText: string;
   modelLabel: string | null;
   baseMessageCount: number;
+  attachments?: TurnAttachmentItem[];
   isFinalizing?: boolean;
+}
+
+interface PendingAttachmentItem {
+  id: string;
+  fileName: string;
+  assetType: string;
+  ref: string | null;
+  previewUrl: string | null;
+  mimeType?: string | null;
+  documentId?: string | null;
+  assetId?: string | null;
+  r2Key?: string | null;
+  scope?: string | null;
 }
 
 // ---- Public API ----------------------------------------------------------
@@ -122,14 +154,28 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
   const historyQuery = useThreadHistory(threadId, {
     paused: Boolean(pendingTurn && !pendingTurn.isFinalizing),
   });
+  const threadDetailsQuery = useThreadDetails(threadId);
+  const updateThreadContextMutation = useUpdateThreadContext(threadId);
+  const threadDocsQuery = useDocumentsList({ threadId, limit: PLAYGROUND_DOCS_LIMIT, offset: 0 });
+  const registryDocsQuery = useDocumentsList({
+    statusFilter: "INDEXED",
+    limit: PLAYGROUND_DOCS_LIMIT,
+    offset: 0,
+  });
   const sendChatMutation = useSendChat();
   const deleteThreadMutation = useDeleteThread();
+  const uploadAssetMutation = useUploadThreadAsset(threadId);
+  const uploadDocMutation = useUploadDocument();
   const [draftInput, setDraftInput] = useState("");
   const [transportMode, setTransportMode] = useState<TransportMode>("stream");
   const [useRag, setUseRag] = useState(false);
   const [ragPreset, setRagPreset] = useState<RagPreset>("balanced");
   const [retrievalMode, setRetrievalMode] = useState<RetrievalMode>("hybrid");
-  const [selectedImageRefs, setSelectedImageRefs] = useState<string[]>([]);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachmentItem[]>([]);
+  const [selectedDocIdsOverride, setSelectedDocIdsOverride] = useState<string[] | null>(null);
+  const [selectedDocsCache, setSelectedDocsCache] = useState<Record<string, DocumentItemResponse>>({});
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [composerNotice, setComposerNotice] = useState<string | null>(null);
   const [latestSources, setLatestSources] = useState<RetrievedSourceItem[]>([]);
   const [turnError, setTurnError] = useState<string | null>(null);
   const [clearThreadFailed, setClearThreadFailed] = useState(false);
@@ -144,6 +190,9 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
   const inFlightRef = useRef(false);
   const transcriptRef = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottomRef = useRef(true);
+  const composerMediaInputRef = useRef<HTMLInputElement | null>(null);
+  const composerDocInputRef = useRef<HTMLInputElement | null>(null);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -207,11 +256,233 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
     setActiveSidePanel((prev) => (prev === panel ? null : panel));
   };
 
-  const handleToggleImageRef = (refValue: string) => {
-    setSelectedImageRefs((prev) =>
-      prev.includes(refValue) ? prev.filter((item) => item !== refValue) : [...prev, refValue],
-    );
+  useEffect(() => {
+    if (!attachMenuOpen) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (attachMenuRef.current && !attachMenuRef.current.contains(event.target as Node)) {
+        setAttachMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setAttachMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [attachMenuOpen]);
+
+  const persistedSelectedDocIds = threadDetailsQuery.data?.selected_document_ids ?? [];
+  const selectedDocumentIds = selectedDocIdsOverride ?? persistedSelectedDocIds;
+  const threadDocsList = threadDocsQuery.data?.documents ?? [];
+  const registryDocsList = registryDocsQuery.data?.documents ?? [];
+
+  const docLookup = new Map<string, DocumentItemResponse>();
+  for (const doc of registryDocsList) {
+    docLookup.set(doc.id, doc);
+  }
+  for (const doc of threadDocsList) {
+    docLookup.set(doc.id, doc);
+  }
+  for (const [docId, doc] of Object.entries(selectedDocsCache)) {
+    if (!docLookup.has(docId)) {
+      docLookup.set(docId, doc);
+    }
+  }
+
+  const threadDocIdSet = new Set(threadDocsList.map((d) => d.id));
+  const selectedContextDocs = selectedDocumentIds
+    .filter((docId) => !threadDocIdSet.has(docId))
+    .map((docId) => ({
+      id: docId,
+      fileName: docLookup.get(docId)?.file_name || `Document ${docId.slice(0, 8)}`,
+      doc: docLookup.get(docId) ?? null,
+    }));
+
+  const handleToggleSelectDocument = async (doc: DocumentItemResponse) => {
+    setTurnError(null);
+    const exists = selectedDocumentIds.includes(doc.id);
+    const nextIds = exists
+      ? selectedDocumentIds.filter((id) => id !== doc.id)
+      : [...selectedDocumentIds, doc.id];
+
+    setSelectedDocsCache((prev) => ({ ...prev, [doc.id]: doc }));
+    setSelectedDocIdsOverride(nextIds);
+    if (!exists) {
+      setUseRag(true);
+    }
+
+    try {
+      const updated = await updateThreadContextMutation.mutateAsync({
+        selected_document_ids: nextIds,
+      });
+      setSelectedDocIdsOverride(updated.selected_document_ids ?? nextIds);
+      if (!exists) {
+        recordRecentThread(identity.userId, {
+          threadId,
+          agentId,
+          preview: draftInput.trim() || `Context: ${doc.file_name}`,
+        });
+        setRecentThreads(readRecentThreads(identity.userId, agentId));
+        setComposerNotice(`Added "${doc.file_name}" to thread RAG context.`);
+        announce(`Added ${doc.file_name} to thread context.`);
+      } else {
+        setComposerNotice(`Removed "${doc.file_name}" from thread RAG context.`);
+        announce(`Removed ${doc.file_name} from thread context.`);
+      }
+    } catch (err) {
+      // Keep local override if offline/mocked without PUT /context, or surface error only if unexpected
+      const msg = err instanceof Error ? err.message : "Could not persist thread context.";
+      setTurnError(msg);
+    }
   };
+
+  const handleToggleImageAsset = (asset: ThreadAssetItem) => {
+    const refValue = asset.r2_key || asset.presigned_url || null;
+    if (!refValue) {
+      return;
+    }
+    setPendingAttachments((prev) => {
+      const exists = prev.some(
+        (item) =>
+          item.id === asset.id ||
+          item.assetId === asset.id ||
+          item.ref === refValue ||
+          (asset.presigned_url && item.previewUrl === asset.presigned_url),
+      );
+      if (exists) {
+        return prev.filter(
+          (item) =>
+            item.id !== asset.id &&
+            item.assetId !== asset.id &&
+            item.ref !== refValue &&
+            item.previewUrl !== asset.presigned_url,
+        );
+      }
+      return [
+        ...prev,
+        {
+          id: asset.id,
+          fileName: asset.file_name,
+          assetType: asset.asset_type,
+          ref: refValue,
+          previewUrl: asset.presigned_url ?? null,
+          mimeType: asset.mime_type ?? null,
+          assetId: asset.id,
+          r2Key: asset.r2_key ?? null,
+          scope: asset.thread_id === threadId ? "thread" : "global",
+        },
+      ];
+    });
+  };
+
+  const handleComposerMediaUpload = async (file: File | null) => {
+    setAttachMenuOpen(false);
+    setTurnError(null);
+    setComposerNotice(null);
+    const errMsg = validateThreadAssetFile(file);
+    if (errMsg) {
+      setTurnError(errMsg);
+      return;
+    }
+
+    try {
+      const res = await uploadAssetMutation.mutateAsync(file as File);
+      const refValue = res.r2_key || res.presigned_url || null;
+      setPendingAttachments((prev) => [
+        ...prev.filter((item) => item.id !== res.id),
+        {
+          id: res.id,
+          fileName: res.file_name,
+          assetType: res.asset_type,
+          ref: refValue,
+          previewUrl: res.presigned_url ?? null,
+          mimeType: file?.type || null,
+          assetId: res.id,
+          r2Key: res.r2_key ?? null,
+          scope: "uploaded",
+        },
+      ]);
+      recordRecentThread(identity.userId, {
+        threadId,
+        agentId,
+        preview: draftInput.trim() || `Attachment: ${res.file_name}`,
+      });
+      setRecentThreads(readRecentThreads(identity.userId, agentId));
+      setComposerNotice(`Attached "${res.file_name}" (${res.asset_type}).`);
+      announce(`Attached ${res.file_name} to prompt.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not attach media file.";
+      setTurnError(msg);
+      announce(`Attachment failed: ${msg}`);
+    } finally {
+      if (composerMediaInputRef.current) {
+        composerMediaInputRef.current.value = "";
+      }
+    }
+  };
+
+  const handleComposerDocUpload = async (file: File | null) => {
+    setAttachMenuOpen(false);
+    setTurnError(null);
+    setComposerNotice(null);
+    const errMsg = validateDocumentFile(file);
+    if (errMsg) {
+      setTurnError(errMsg);
+      return;
+    }
+
+    try {
+      const res = await uploadDocMutation.mutateAsync({
+        file: file as File,
+        threadId,
+        preset: ragPreset,
+        indexGraph: false,
+      });
+      setUseRag(true);
+      setActiveSidePanel("knowledge");
+      setPendingAttachments((prev) => [
+        ...prev.filter((item) => item.id !== res.id),
+        {
+          id: res.id,
+          fileName: res.file_name,
+          assetType: "document",
+          ref: null,
+          previewUrl: `/api/v1/documents/${encodeURIComponent(res.id)}/download?inline=true`,
+          mimeType: file?.type || null,
+          documentId: res.id,
+          r2Key: res.r2_key ?? null,
+          scope: "uploaded",
+        },
+      ]);
+      recordRecentThread(identity.userId, {
+        threadId,
+        agentId,
+        preview: draftInput.trim() || `Document: ${res.file_name}`,
+      });
+      setRecentThreads(readRecentThreads(identity.userId, agentId));
+      setComposerNotice(`Indexing "${res.file_name}" (${res.status}) for this chat.`);
+      announce(`Queued thread document ${res.file_name}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not index document.";
+      setTurnError(msg);
+      announce(`Document indexing failed: ${msg}`);
+    } finally {
+      if (composerDocInputRef.current) {
+        composerDocInputRef.current.value = "";
+      }
+    }
+  };
+
+  const selectedImageRefs = pendingAttachments
+    .filter((item) => item.assetType === "image" && Boolean(item.ref))
+    .map((item) => item.ref as string);
 
   const isSending =
     isStreaming || sendChatMutation.isPending || isSyncingInterrupted;
@@ -235,6 +506,8 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
       removeRecentThread(identity.userId, threadId);
       setRecentThreads(readRecentThreads(identity.userId, agentId));
       setLatestSources([]);
+      setSelectedDocIdsOverride([]);
+      setPendingAttachments([]);
       setConfirmClearThread(false);
       await historyQuery.refetch();
       announce("Cleared thread conversation history.");
@@ -273,15 +546,30 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
     setTurnError(null);
     setClearThreadFailed(false);
 
+    const turnAttachmentsPayload: TurnAttachmentItem[] = pendingAttachments.map((item) => ({
+      kind: item.assetType === "image" ? "image" : "document",
+      id: item.id,
+      file_name: item.fileName,
+      mime_type: item.mimeType ?? undefined,
+      url: item.previewUrl ?? undefined,
+      document_id: item.documentId ?? undefined,
+      asset_id: item.assetId ?? undefined,
+      r2_key: item.r2Key ?? undefined,
+      scope: item.scope ?? "uploaded",
+    }));
+
+    const effectiveUseRag = useRag || selectedDocumentIds.length > 0;
     const requestBody = {
       agent_id: agentId,
       thread_id: threadId,
       user_id: identity.userId,
       message: trimmed,
-      use_rag: useRag,
-      rag_preset: useRag ? ragPreset : undefined,
-      retrieval_mode: useRag ? retrievalMode : undefined,
+      use_rag: effectiveUseRag,
+      rag_preset: effectiveUseRag ? ragPreset : undefined,
+      retrieval_mode: effectiveUseRag ? retrievalMode : undefined,
       images: selectedImageRefs.length > 0 ? selectedImageRefs : undefined,
+      document_ids: selectedDocumentIds.length > 0 ? selectedDocumentIds : undefined,
+      attachments: turnAttachmentsPayload.length > 0 ? turnAttachmentsPayload : undefined,
     };
 
     const baseMessageCount = visibleMessages.length;
@@ -293,6 +581,7 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
         reasoningText: "",
         modelLabel: agentQuery.data?.config?.model?.model_id ?? null,
         baseMessageCount,
+        attachments: turnAttachmentsPayload,
       });
       setDraftInput("");
 
@@ -309,7 +598,8 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
             : prev,
         );
         setLatestSources(Array.isArray(result.sources) ? (result.sources as RetrievedSourceItem[]) : []);
-        setSelectedImageRefs([]);
+        setPendingAttachments([]);
+        setComposerNotice(null);
         recordRecentThread(identity.userId, {
           threadId,
           agentId,
@@ -340,6 +630,7 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
       reasoningText: "",
       modelLabel: agentQuery.data?.config?.model?.model_id ?? null,
       baseMessageCount,
+      attachments: turnAttachmentsPayload,
     });
 
     let completedNormally = false;
@@ -378,7 +669,8 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
       setLatestSources(
         Array.isArray(endEvent.sources) ? (endEvent.sources as RetrievedSourceItem[]) : [],
       );
-      setSelectedImageRefs([]);
+      setPendingAttachments([]);
+      setComposerNotice(null);
       recordRecentThread(identity.userId, {
         threadId,
         agentId,
@@ -421,6 +713,12 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
     ? visibleMessages.slice(0, activePendingTurn.baseMessageCount)
     : visibleMessages;
   const showPendingTurn = Boolean(activePendingTurn);
+
+  const canClearThread =
+    persistedMessages.length > 0 ||
+    clearThreadFailed ||
+    recentThreads.some((entry) => entry.threadId === threadId) ||
+    selectedDocumentIds.length > 0;
 
   const agent = agentQuery.data ?? null;
   const activeModel = agent?.config?.model?.model_id ?? "default";
@@ -517,7 +815,7 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
                 <span>Refresh</span>
               </button>
 
-              {persistedMessages.length > 0 && !confirmClearThread && (
+              {canClearThread && !confirmClearThread && (
                 <button
                   type="button"
                   onClick={() => setConfirmClearThread(true)}
@@ -533,7 +831,9 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
 
           {confirmClearThread && (
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-900">
-              <span>Delete server-stored conversation checkpoints for this thread?</span>
+              <span>
+                Delete this thread, its conversation checkpoints, and any thread-scoped documents or media?
+              </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -628,7 +928,13 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
             {showPendingTurn && activePendingTurn && (
               <>
                 <TranscriptBubble
-                  message={{ role: "human", content: activePendingTurn.userMessage }}
+                  message={{
+                    role: "human",
+                    content: activePendingTurn.userMessage,
+                    attachments: activePendingTurn.attachments,
+                  }}
+                  agentId={agentId}
+                  threadId={threadId}
                 />
                 <div className="flex items-start gap-3">
                   <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700">
@@ -730,26 +1036,278 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
             }}
             className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6"
           >
-            <label htmlFor="playground-message-input" className="sr-only">
-              Message to agent
-            </label>
-            <textarea
-              id="playground-message-input"
-              rows={2}
-              value={draftInput}
-              onChange={(e) => setDraftInput(e.target.value)}
-              onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-              placeholder="Write a prompt (Ctrl+Enter or Send)..."
-              className="w-full resize-y rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-600/20 focus:outline-none"
+            {/* Hidden file inputs triggered from the sleek composer '+' menu */}
+            <input
+              ref={composerMediaInputRef}
+              id="composer-media-upload-input"
+              aria-label="Attach photos and files"
+              type="file"
+              disabled={isSending || uploadAssetMutation.isPending}
+              onChange={(e) => void handleComposerMediaUpload(e.target.files?.[0] ?? null)}
+              className="sr-only"
             />
+            <input
+              ref={composerDocInputRef}
+              id="composer-doc-upload-input"
+              aria-label="Index document for chat"
+              type="file"
+              disabled={isSending || uploadDocMutation.isPending}
+              onChange={(e) => void handleComposerDocUpload(e.target.files?.[0] ?? null)}
+              className="sr-only"
+            />
+
+            {composerNotice && (
+              <div
+                role="status"
+                className="mb-2 flex items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs text-emerald-900"
+              >
+                <span>{composerNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setComposerNotice(null)}
+                  className="font-medium text-emerald-800 hover:underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            <div className="overflow-hidden rounded-lg border border-slate-300 bg-white focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-600/20">
+              {(selectedContextDocs.length > 0 ||
+                threadDocsList.length > 0 ||
+                pendingAttachments.length > 0 ||
+                uploadAssetMutation.isPending ||
+                uploadDocMutation.isPending) && (
+                <div
+                  aria-label="Selected context and prompt attachments"
+                  className="space-y-1.5 border-b border-slate-100 bg-slate-50/70 px-3 py-2"
+                >
+                  {(selectedContextDocs.length > 0 || threadDocsList.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        In context:
+                      </span>
+                      {selectedContextDocs.map((entry) => (
+                        <span
+                          key={`ctx-doc-${entry.id}`}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 py-0.5 pr-1 pl-2 text-xs text-indigo-900"
+                        >
+                          <Globe className="h-3 w-3 shrink-0 text-indigo-600" aria-hidden="true" />
+                          <span className="max-w-44 truncate font-medium">{entry.fileName}</span>
+                          <span className="rounded bg-white px-1 text-[10px] font-medium text-indigo-700">
+                            Selected
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (entry.doc) {
+                                void handleToggleSelectDocument(entry.doc);
+                              } else {
+                                const next = selectedDocumentIds.filter((id) => id !== entry.id);
+                                setSelectedDocIdsOverride(next);
+                                void updateThreadContextMutation.mutateAsync({
+                                  selected_document_ids: next,
+                                });
+                              }
+                            }}
+                            aria-label={`Remove context document ${entry.fileName}`}
+                            className="rounded p-0.5 text-indigo-500 hover:bg-indigo-100 hover:text-indigo-900"
+                          >
+                            <X className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        </span>
+                      ))}
+                      {threadDocsList.map((doc) => (
+                        <span
+                          key={`thread-doc-${doc.id}`}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white py-0.5 px-2 text-xs text-slate-700"
+                        >
+                          <FileText className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
+                          <span className="max-w-40 truncate font-medium">{doc.file_name}</span>
+                          <span className="text-[10px] text-slate-500">
+                            {doc.status === "INDEXED" ? "Thread RAG" : doc.status}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {(pendingAttachments.length > 0 ||
+                    uploadAssetMutation.isPending ||
+                    uploadDocMutation.isPending) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        Attached:
+                      </span>
+                      {pendingAttachments.map((item) => (
+                        <span
+                          key={item.id}
+                          className="inline-flex items-center gap-2 rounded-md border border-slate-200 bg-white py-1 pr-1.5 pl-2 text-xs text-slate-800 shadow-2xs"
+                        >
+                          {item.assetType === "image" && item.previewUrl ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={item.previewUrl}
+                              alt={item.fileName}
+                              className="h-5 w-5 rounded object-cover"
+                            />
+                          ) : item.assetType === "document" ? (
+                            <FileText className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
+                          ) : (
+                            <Paperclip className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                          )}
+                          <span className="max-w-44 truncate font-medium">{item.fileName}</span>
+                          <span className="rounded bg-slate-100 px-1 text-[10px] text-slate-600">
+                            {item.scope === "global"
+                              ? "Global"
+                              : item.assetType === "document"
+                                ? "Doc"
+                                : "Image"}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingAttachments((prev) =>
+                                prev.filter((candidate) => candidate.id !== item.id),
+                              )
+                            }
+                            aria-label={`Remove attachment ${item.fileName}`}
+                            className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                          >
+                            <X className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        </span>
+                      ))}
+                      {(uploadAssetMutation.isPending || uploadDocMutation.isPending) && (
+                        <span className="inline-flex items-center gap-1 text-xs text-indigo-700">
+                          <Paperclip className="h-3.5 w-3.5 animate-pulse" aria-hidden="true" />
+                          <span>
+                            {uploadDocMutation.isPending
+                              ? "Uploading document..."
+                              : "Uploading attachment..."}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <label htmlFor="playground-message-input" className="sr-only">
+                Message to agent
+              </label>
+              <textarea
+                id="playground-message-input"
+                rows={2}
+                value={draftInput}
+                onChange={(e) => setDraftInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+                placeholder="Write a prompt (Ctrl+Enter or Send)..."
+                className="block w-full resize-y border-0 bg-transparent px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
+              />
+            </div>
 
             <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                {/* ChatGPT-style '+' attachment & RAG action menu */}
+                <div ref={attachMenuRef} className="relative">
+                  <button
+                    type="button"
+                    disabled={
+                      isSending || uploadAssetMutation.isPending || uploadDocMutation.isPending
+                    }
+                    onClick={() => setAttachMenuOpen((prev) => !prev)}
+                    aria-label="Attach files or knowledge"
+                    aria-expanded={attachMenuOpen}
+                    title="Add photos, files, or thread documents"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-slate-300 bg-white text-slate-700 transition-colors hover:bg-slate-100 hover:text-indigo-700 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                  >
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                  </button>
+
+                  {attachMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Composer attachment options"
+                      className="absolute bottom-full left-0 z-30 mb-2 w-72 rounded-lg border border-slate-200 bg-white p-1.5 shadow-xl"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          composerMediaInputRef.current?.click();
+                        }}
+                        className="flex w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left hover:bg-slate-100"
+                      >
+                        <ImagePlus
+                          className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          <span className="block text-xs font-medium text-slate-900">
+                            Add photos &amp; files
+                          </span>
+                          <span className="block text-[11px] text-slate-500">
+                            Attach to this prompt (up to 10 MB, not indexed)
+                          </span>
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          composerDocInputRef.current?.click();
+                        }}
+                        className="flex w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left hover:bg-slate-100"
+                      >
+                        <FileUp
+                          className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          <span className="block text-xs font-medium text-slate-900">
+                            Index document for chat
+                          </span>
+                          <span className="block text-[11px] text-slate-500">
+                            Embed PDF/Markdown into thread RAG (up to 25 MB)
+                          </span>
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          setActiveSidePanel("knowledge");
+                        }}
+                        className="flex w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left hover:bg-slate-100"
+                      >
+                        <BookOpen
+                          className="mt-0.5 h-4 w-4 shrink-0 text-slate-600"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          <span className="block text-xs font-medium text-slate-900">
+                            Browse thread media &amp; docs
+                          </span>
+                          <span className="block text-[11px] text-slate-500">
+                            Open Knowledge &amp; Assets drawer
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
                 <label className="inline-flex items-center gap-1.5">
                   <span>Mode:</span>
                   <select
@@ -764,52 +1322,73 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
                   </select>
                 </label>
 
-                <label className="inline-flex cursor-pointer items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={useRag}
-                    disabled={isSending}
-                    onChange={(e) => setUseRag(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                <div className="inline-flex items-center gap-1">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={useRag}
+                      disabled={isSending}
+                      onChange={(e) => setUseRag(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+                    />
+                    <span>Use RAG</span>
+                  </label>
+                  <InfoHint
+                    label="Grounding and citations help"
+                    description="Retrieves relevant chunks from your thread and global documents before generating a reply, attaching clickable source citations."
+                    side="top"
                   />
-                  <span>Use RAG</span>
-                </label>
+                </div>
 
                 {useRag && (
                   <>
-                    <label className="inline-flex items-center gap-1">
-                      <span>Preset:</span>
-                      <select
-                        aria-label="RAG preset"
-                        value={ragPreset}
-                        disabled={isSending}
-                        onChange={(e) => setRagPreset(e.target.value as RagPreset)}
-                        className="rounded border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-800"
-                      >
-                        {RAG_PRESETS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                    <div className="inline-flex items-center gap-1">
+                      <label className="inline-flex items-center gap-1">
+                        <span>Preset:</span>
+                        <select
+                          aria-label="RAG preset"
+                          value={ragPreset}
+                          disabled={isSending}
+                          onChange={(e) => setRagPreset(e.target.value as RagPreset)}
+                          className="rounded border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-800"
+                        >
+                          {RAG_PRESETS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <InfoHint
+                        label="Precision vs recall balance"
+                        description="Balanced mixes speed and depth; High precision favors stricter exact matches; High recall casts a wider candidate net."
+                        side="top"
+                      />
+                    </div>
 
-                    <label className="inline-flex items-center gap-1">
-                      <span>Strategy:</span>
-                      <select
-                        aria-label="RAG retrieval mode"
-                        value={retrievalMode}
-                        disabled={isSending}
-                        onChange={(e) => setRetrievalMode(e.target.value as RetrievalMode)}
-                        className="rounded border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-800"
-                      >
-                        {RETRIEVAL_MODES.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                    <div className="inline-flex items-center gap-1">
+                      <label className="inline-flex items-center gap-1">
+                        <span>Strategy:</span>
+                        <select
+                          aria-label="RAG retrieval mode"
+                          value={retrievalMode}
+                          disabled={isSending}
+                          onChange={(e) => setRetrievalMode(e.target.value as RetrievalMode)}
+                          className="rounded border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-800"
+                        >
+                          {RETRIEVAL_MODES.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <InfoHint
+                        label="Query engine help"
+                        description="Hybrid blends dense vectors + FTS keywords via RRF; LightRAG queries the entity/relationship graph; Multi-query expands your prompt into sub-queries."
+                        side="top"
+                      />
+                    </div>
                   </>
                 )}
 
@@ -858,7 +1437,19 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
                 threadId={threadId}
                 sources={latestSources}
                 selectedImageRefs={selectedImageRefs}
-                onToggleImageRef={handleToggleImageRef}
+                selectedDocumentIds={selectedDocumentIds}
+                onToggleImageAsset={handleToggleImageAsset}
+                onToggleSelectDocument={(doc) => {
+                  void handleToggleSelectDocument(doc);
+                }}
+                onThreadActivity={(label) => {
+                  recordRecentThread(identity.userId, {
+                    threadId,
+                    agentId,
+                    preview: draftInput.trim() || label,
+                  });
+                  setRecentThreads(readRecentThreads(identity.userId, agentId));
+                }}
                 onClose={() => setActiveSidePanel(null)}
               />
             ) : (
@@ -1044,6 +1635,73 @@ function TranscriptBubble({
         <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
           {isHuman ? "You" : message.role === "system" ? "System" : "Assistant"}
         </p>
+
+        {isHuman && Array.isArray(message.attachments) && message.attachments.length > 0 && (
+          <div
+            aria-label="Turn attachments"
+            className="mb-2 flex flex-wrap gap-2"
+          >
+            {message.attachments.map((att, attIdx) => {
+              if (att.kind === "image") {
+                return (
+                  <div
+                    key={`${att.id}-${attIdx}`}
+                    className="overflow-hidden rounded-md border border-indigo-200 bg-white shadow-2xs"
+                  >
+                    {att.url ? (
+                      <a
+                        href={att.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="block"
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={att.url}
+                          alt={att.file_name}
+                          className="h-24 w-32 object-cover"
+                        />
+                        <span className="block max-w-32 truncate border-t border-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
+                          {att.file_name}
+                        </span>
+                      </a>
+                    ) : (
+                      <div className="flex items-center gap-1.5 px-2 py-1 text-xs text-slate-700">
+                        <ImagePlus className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
+                        <span className="max-w-44 truncate font-medium">{att.file_name}</span>
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              if (att.document_id) {
+                return (
+                  <Link
+                    key={`${att.id}-${attIdx}`}
+                    href={buildDocumentInspectHref(att.document_id, { returnTo: returnPath })}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-indigo-200 bg-white px-2.5 py-1 text-xs font-medium text-indigo-800 hover:bg-indigo-100/60"
+                  >
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-600" aria-hidden="true" />
+                    <span className="max-w-48 truncate">{att.file_name}</span>
+                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  </Link>
+                );
+              }
+
+              return (
+                <span
+                  key={`${att.id}-${attIdx}`}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-indigo-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-800"
+                >
+                  <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-600" aria-hidden="true" />
+                  <span className="max-w-48 truncate">{att.file_name}</span>
+                </span>
+              );
+            })}
+          </div>
+        )}
+
         {isHuman ? (
           <div className="whitespace-pre-wrap">{message.content}</div>
         ) : (

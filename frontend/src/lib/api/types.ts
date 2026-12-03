@@ -10,6 +10,7 @@ export type AgentCloneRequest = components["schemas"]["AgentCloneRequest"];
 export type AgentResponse = components["schemas"]["AgentResponse"];
 export type AgentListResponse = components["schemas"]["AgentListResponse"];
 
+export type TurnAttachmentItem = components["schemas"]["TurnAttachmentItem"];
 export type ChatRequest = components["schemas"]["ChatRequest"];
 export type ChatResponse = components["schemas"]["ChatResponse"];
 export type ChatMessage = components["schemas"]["ChatMessage"];
@@ -17,6 +18,8 @@ export type ThreadHistoryResponse = components["schemas"]["ThreadHistoryResponse
 export type DeleteThreadResponse = components["schemas"]["DeleteThreadResponse"];
 export type ThreadAssetItem = components["schemas"]["ThreadAssetItem"];
 export type ThreadAssetUploadResponse = components["schemas"]["ThreadAssetUploadResponse"];
+export type ThreadContextUpdateRequest = components["schemas"]["ThreadContextUpdateRequest"];
+export type ThreadContextResponse = components["schemas"]["ThreadContextResponse"];
 export type ThreadDetailsResponse = components["schemas"]["ThreadDetailsResponse"];
 
 export type DocumentUploadResponse = components["schemas"]["DocumentUploadResponse"];

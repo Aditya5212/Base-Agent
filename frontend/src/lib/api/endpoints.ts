@@ -26,6 +26,8 @@ import type {
   RetryDocumentRequest,
   ThreadAssetItem,
   ThreadAssetUploadResponse,
+  ThreadContextResponse,
+  ThreadContextUpdateRequest,
   ThreadDetailsResponse,
   ThreadHistoryResponse,
   UserCreate,
@@ -210,6 +212,33 @@ export async function fetchThreadAssets(
   return apiFetch<ThreadAssetItem[]>(`/chat/${encodeURIComponent(threadId)}/assets`, {
     identity,
     method: "GET",
+  });
+}
+
+export async function fetchUserAssets(
+  identity: MockIdentity,
+  params: { assetType?: string; limit?: number; offset?: number } = {},
+): Promise<ThreadAssetItem[]> {
+  return apiFetch<ThreadAssetItem[]>("/chat/assets", {
+    identity,
+    method: "GET",
+    query: {
+      asset_type: params.assetType || undefined,
+      limit: params.limit ?? 100,
+      offset: params.offset ?? 0,
+    },
+  });
+}
+
+export async function updateThreadContext(
+  identity: MockIdentity,
+  threadId: string,
+  payload: ThreadContextUpdateRequest,
+): Promise<ThreadContextResponse> {
+  return apiFetch<ThreadContextResponse>(`/chat/${encodeURIComponent(threadId)}/context`, {
+    identity,
+    method: "PUT",
+    json: payload,
   });
 }
 

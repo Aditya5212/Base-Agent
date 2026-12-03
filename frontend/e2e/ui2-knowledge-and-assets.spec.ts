@@ -97,7 +97,21 @@ async function installUi2MockBackend(page: Page) {
       presigned_url: string;
     }>
   >();
-  const histories = new Map<string, Array<{ role: string; content: string }>>();
+  const histories = new Map<
+    string,
+    Array<{ role: string; content: string; attachments?: unknown[] }>
+  >();
+  const selectedContextByThread = new Map<string, string[]>();
+  const globalRegistryAsset = {
+    id: "asset-global-1",
+    thread_id: "thread-beta",
+    asset_type: "image",
+    file_name: "architecture.png",
+    mime_type: "image/png",
+    file_size: 4096,
+    r2_key: "threads/thread-beta/architecture.png",
+    presigned_url: "https://r2.example/architecture.png",
+  };
   let alphaUploadPolls = 0;
   let alphaDeleteFailsRemaining = 1;
 
@@ -330,18 +344,44 @@ async function installUi2MockBackend(page: Page) {
 
     const detailsMatch = url.pathname.match(/\/chat\/([^/]+)\/details$/);
     if (detailsMatch) {
+      const tid = detailsMatch[1];
       return route.fulfill({
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
-          id: detailsMatch[1],
+          id: tid,
           user_id: userId,
           title: "Conversation",
           metadata: {},
           is_pinned: false,
           is_archived: false,
+          selected_document_ids: selectedContextByThread.get(tid) ?? [],
           assets: [],
         }),
+      });
+    }
+
+    const contextMatch = url.pathname.match(/\/chat\/([^/]+)\/context$/);
+    if (contextMatch && req.method() === "PUT") {
+      const tid = contextMatch[1];
+      const body = req.postDataJSON() as { selected_document_ids: string[] };
+      selectedContextByThread.set(tid, body.selected_document_ids);
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          thread_id: tid,
+          selected_document_ids: body.selected_document_ids,
+        }),
+      });
+    }
+
+    if (url.pathname.endsWith("/chat/assets") && req.method() === "GET") {
+      const allAssets = [...assetsByThread.values()].flat();
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify([...allAssets, globalRegistryAsset]),
       });
     }
 
@@ -396,12 +436,20 @@ async function installUi2MockBackend(page: Page) {
     }
 
     if (url.pathname.endsWith("/chat/stream") && req.method() === "POST") {
-      const body = req.postDataJSON() as { thread_id: string; message: string };
+      const body = req.postDataJSON() as {
+        thread_id: string;
+        message: string;
+        attachments?: unknown[];
+      };
       const existing = histories.get(body.thread_id) ?? [];
       const reply = "Alpha uses 99/min rate limit [Source 1].";
       histories.set(body.thread_id, [
         ...existing,
-        { role: "human", content: body.message },
+        {
+          role: "human",
+          content: body.message,
+          attachments: body.attachments ?? [],
+        },
         { role: "ai", content: reply },
       ]);
       const sseBody = [
@@ -465,8 +513,11 @@ test.describe("UI 2 Knowledge Library & Thread Attachments", () => {
   }) => {
     await installUi2MockBackend(page);
 
-    // 1. Open Knowledge Library & verify global scope + upload + reload polling
+    // 1. Open Knowledge Library -> "All documents" shows tenant docs -> switch to "Global library" to isolate global-only
     await page.goto("/knowledge");
+    await expect(page.getByText("global-handbook.md")).toBeVisible();
+    await expect(page.getByText("alpha-notes.md")).toBeVisible();
+    await page.getByRole("tab", { name: "Global library" }).click();
     await expect(page.getByText("global-handbook.md")).toBeVisible();
     await expect(page.getByText("alpha-notes.md")).not.toBeVisible();
 
@@ -492,19 +543,34 @@ test.describe("UI 2 Knowledge Library & Thread Attachments", () => {
     await expect(page.getByText("late-arrival.md")).toBeVisible();
     await expect(page.getByText("INDEXED").first()).toBeVisible({ timeout: 8000 });
 
-    // 2. Open Playground for thread-alpha -> attach media -> RAG turn -> click cited chunk -> Back
+    // 2. Open Playground for thread-alpha -> attach media from composer '+' menu -> verify gallery -> RAG turn -> click cited chunk -> Back
     await page.goto("/agents/agent-1/playground/thread-alpha");
-    await page.getByRole("button", { name: "Toggle knowledge and assets panel" }).click();
-    await expect(page.getByText("alpha-notes.md")).toBeVisible();
-
+    await page.getByRole("button", { name: "Attach files or knowledge" }).click();
+    await expect(page.getByRole("menuitem", { name: /Add photos & files/i })).toBeVisible();
     await page
-      .getByLabel(/Media or file attachment/i)
+      .getByLabel("Attach photos and files")
       .setInputFiles({ name: "mockup.png", mimeType: "image/png", buffer: Buffer.from("png") });
-    await expect(page.getByText("mockup.png", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Remove attachment mockup.png" })).toBeVisible();
 
-    await page.getByLabel("Use RAG").check();
+    await page.getByRole("button", { name: "Toggle knowledge and assets panel" }).click();
+    await expect(page.getByText("Thread Media (1)")).toBeVisible();
+    await expect(page.getByText("architecture.png")).toBeVisible();
+
+    // Select global document into thread context & select global image into prompt context
+    await page
+      .getByRole("region", { name: "Documents section" })
+      .getByRole("button", { name: "Add to thread" })
+      .first()
+      .click();
+    await expect(
+      page.getByRole("button", { name: "Remove context document global-handbook.md" }),
+    ).toBeVisible();
+
     await page.getByLabel("Message to agent").fill("What is the alpha rate limit?");
     await page.getByRole("button", { name: "Send" }).click();
+
+    await expect(page.getByLabel("Turn attachments")).toBeVisible();
+    await expect(page.getByLabel("Turn attachments").getByText("mockup.png")).toBeVisible();
 
     const citationLink = page.getByRole("link", {
       name: /\[Source 1\] alpha-notes\.md · Alpha Architecture/,
@@ -527,7 +593,6 @@ test.describe("UI 2 Knowledge Library & Thread Attachments", () => {
     await page.getByRole("button", { name: "Retry cleanup" }).click();
 
     await page.goto("/knowledge");
-    await page.getByRole("tab", { name: "All tenant docs" }).click();
     await expect(page.getByText("global-handbook.md")).toBeVisible();
     await expect(page.getByText("beta-secret.md")).toBeVisible();
     await expect(page.getByText("alpha-notes.md")).not.toBeVisible();

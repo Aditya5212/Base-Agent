@@ -12,6 +12,7 @@ import React, { useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, FileUp } from "lucide-react";
 
 import { useLiveAnnouncer } from "@/components/providers";
+import { InfoHint } from "@/components/ui/info-hint";
 import type { RecentThreadEntry } from "@/features/agents/recent-threads";
 import { useUploadDocument } from "@/lib/api/hooks";
 import type { RagPreset } from "@/lib/api/types";
@@ -129,9 +130,15 @@ export function KnowledgeUploadForm({
 
       <div className="grid gap-3 md:grid-cols-12 md:items-end">
         <div className="md:col-span-4">
-          <label htmlFor="kb-upload-file" className="block text-xs font-medium text-slate-700">
-            Document file
-          </label>
+          <div className="flex items-center gap-1">
+            <label htmlFor="kb-upload-file" className="block text-xs font-medium text-slate-700">
+              Document file
+            </label>
+            <InfoHint
+              label="Upload format and size details"
+              description="Parsed via Microsoft MarkItDown into section-aware chunks and stored in Cloudflare R2 (max 25 MB). Supports PDF, DOCX, XLSX, HTML, TXT, and Markdown."
+            />
+          </div>
           <input
             ref={fileInputRef}
             id="kb-upload-file"
@@ -146,9 +153,15 @@ export function KnowledgeUploadForm({
         </div>
 
         <div className="md:col-span-2">
-          <label htmlFor="kb-upload-scope" className="block text-xs font-medium text-slate-700">
-            Scope
-          </label>
+          <div className="flex items-center gap-1">
+            <label htmlFor="kb-upload-scope" className="block text-xs font-medium text-slate-700">
+              Scope
+            </label>
+            <InfoHint
+              label="Visibility rules help"
+              description="Global library documents can be retrieved across every chat. Thread isolated documents are restricted strictly to the selected conversation thread."
+            />
+          </div>
           <select
             id="kb-upload-scope"
             value={scope}
@@ -162,12 +175,18 @@ export function KnowledgeUploadForm({
 
         {scope === "thread" && (
           <div className="md:col-span-3">
-            <label
-              htmlFor="kb-upload-thread-id"
-              className="block text-xs font-medium text-slate-700"
-            >
-              Target thread ID
-            </label>
+            <div className="flex items-center gap-1">
+              <label
+                htmlFor="kb-upload-thread-id"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Target thread ID
+              </label>
+              <InfoHint
+                label="Conversation namespace binding"
+                description="Binds the document exclusively to this thread's namespace. Deleting the thread removes its thread-scoped documents."
+              />
+            </div>
             <input
               id="kb-upload-thread-id"
               type="text"
@@ -190,9 +209,15 @@ export function KnowledgeUploadForm({
         )}
 
         <div className={scope === "thread" ? "md:col-span-2" : "md:col-span-3"}>
-          <label htmlFor="kb-upload-preset" className="block text-xs font-medium text-slate-700">
-            Chunking preset
-          </label>
+          <div className="flex items-center gap-1">
+            <label htmlFor="kb-upload-preset" className="block text-xs font-medium text-slate-700">
+              Chunking preset
+            </label>
+            <InfoHint
+              label="Chunk size and overlap details"
+              description="Controls token chunk size and overlap: High precision creates finer exact-match chunks; High recall keeps larger surrounding context; Balanced is the general default."
+            />
+          </div>
           <select
             id="kb-upload-preset"
             value={preset}
@@ -208,15 +233,22 @@ export function KnowledgeUploadForm({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 md:col-span-3">
-          <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-700">
-            <input
-              type="checkbox"
-              checked={indexGraph}
-              onChange={(e) => setIndexGraph(e.target.checked)}
-              className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+          <div className="inline-flex items-center gap-1.5">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={indexGraph}
+                onChange={(e) => setIndexGraph(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-600"
+              />
+              <span>Graph index</span>
+            </label>
+            <InfoHint
+              label="LightRAG extraction details"
+              description="Also extracts entities and relationships into a LightRAG knowledge graph for multi-hop reasoning. Adds LLM extraction time and cost beyond standard hybrid vector + keyword indexing."
+              align="right"
             />
-            <span>Graph index</span>
-          </label>
+          </div>
 
           <button
             type="submit"

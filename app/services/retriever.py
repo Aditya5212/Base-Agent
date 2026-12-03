@@ -38,6 +38,7 @@ def build_rag_filter(
     thread_id: str | None = None,
     thread_scoped_only: bool = False,
     scope: RetrievalScope | str | None = None,
+    selected_document_ids: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Builds a structured metadata filter compatible with both PGVector and sparse search.
 
@@ -54,6 +55,7 @@ def build_rag_filter(
         scope=scope,
         thread_id=thread_id,
         thread_scoped_only=thread_scoped_only,
+        selected_document_ids=selected_document_ids,
     )
 
 
@@ -195,6 +197,7 @@ def apply_reciprocal_rank_fusion(
     config: RAGConfig | None = None,
     active_thread_id: str | None = None,
     thread_boost: float = 0.05,
+    selected_document_ids: list[str] | None = None,
 ) -> list[Document]:
     """Combines dense and sparse ranked lists using Reciprocal Rank Fusion (RRF).
 
@@ -229,13 +232,20 @@ def apply_reciprocal_rank_fusion(
         sparse_ranks[fingerprint] = rank
         rrf_scores[fingerprint] = rrf_scores.get(fingerprint, 0.0) + (w_sparse / (k + rank))
 
-    # Apply active thread bonus to prioritize conversation-specific knowledge
+    # Apply active thread / explicit selection bonus to prioritize conversation-specific knowledge
+    selected_set = {str(doc_id) for doc_id in (selected_document_ids or []) if str(doc_id).strip()}
     for fp, doc in doc_registry.items():
         doc_thread = doc.metadata.get("thread_id")
+        doc_id_str = str(doc.metadata.get("document_id") or "")
         if active_thread_id and doc_thread == active_thread_id:
             rrf_scores[fp] += thread_boost
             doc.metadata["is_thread_document"] = True
             doc.metadata["retrieval_scope"] = "thread"
+            doc.metadata["thread_boost_applied"] = thread_boost
+        elif doc_id_str and doc_id_str in selected_set:
+            rrf_scores[fp] += thread_boost
+            doc.metadata["is_thread_document"] = True
+            doc.metadata["retrieval_scope"] = "selected"
             doc.metadata["thread_boost_applied"] = thread_boost
         else:
             doc.metadata["is_thread_document"] = False
@@ -275,6 +285,7 @@ async def hybrid_search(
     thread_scoped_only: bool = False,
     scope: RetrievalScope | str | None = None,
     thread_boost: float = 0.05,
+    selected_document_ids: list[str] | None = None,
 ) -> list[Document]:
     """Executes end-to-end hybrid search (dense pgvector + sparse PostgreSQL FTS) with RRF fusion.
 
@@ -287,6 +298,7 @@ async def hybrid_search(
         thread_scoped_only: If True, search strictly thread-scoped documents without global fallback.
         scope: Explicit RetrievalScope ('global_only', 'thread_only', 'thread_with_global', 'all_user').
         thread_boost: Score bonus awarded to chunks originating from active thread in RRF.
+        selected_document_ids: Optional explicit document UUIDs added to the active thread context.
 
     Returns:
         Ranked list of top-K fused Document objects.
@@ -305,6 +317,7 @@ async def hybrid_search(
                 thread_id=thread_id,
                 thread_scoped_only=thread_scoped_only,
                 scope=scope,
+                selected_document_ids=selected_document_ids,
             )
 
     # Execute dense and sparse retrieval in parallel to minimise wall-clock latency
@@ -330,6 +343,7 @@ async def hybrid_search(
         config=rag_cfg,
         active_thread_id=thread_id,
         thread_boost=thread_boost,
+        selected_document_ids=selected_document_ids,
     )
     return fused_results
 

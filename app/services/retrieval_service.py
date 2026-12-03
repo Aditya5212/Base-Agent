@@ -76,10 +76,12 @@ def build_scoped_filter(
     scope: RetrievalScope | str | None = None,
     thread_id: str | None = None,
     thread_scoped_only: bool = False,
+    selected_document_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Constructs a structured filter compatible with PGVector and PostgreSQL FTS sparse search.
 
-    Guarantees user boundary enforcement in every query.
+    Guarantees user boundary enforcement in every query. Optionally merges explicit
+    user-selected document IDs into the active thread/global scope.
     """
     active_scope = resolve_retrieval_scope(
         scope=scope,
@@ -88,10 +90,22 @@ def build_scoped_filter(
     )
 
     user_clause = {"user_id": {"$eq": str(user_id)}}
+    doc_clauses = [
+        {"document_id": {"$eq": str(doc_id).strip()}}
+        for doc_id in (selected_document_ids or [])
+        if str(doc_id).strip()
+    ][:50]
 
     if active_scope == RetrievalScope.THREAD_ONLY:
         if not thread_id:
             raise ValueError("RetrievalScope.THREAD_ONLY requires a valid thread_id")
+        if doc_clauses:
+            return {
+                "$and": [
+                    user_clause,
+                    {"$or": [{"thread_id": {"$eq": str(thread_id)}}, *doc_clauses]},
+                ]
+            }
         return {
             "$and": [
                 user_clause,
@@ -105,7 +119,11 @@ def build_scoped_filter(
             return {
                 "$and": [
                     user_clause,
-                    {"thread_id": {"$exists": False}},
+                    {
+                        "$or": [{"thread_id": {"$exists": False}}, *doc_clauses]
+                    }
+                    if doc_clauses
+                    else {"thread_id": {"$exists": False}},
                 ]
             }
         return {
@@ -115,15 +133,30 @@ def build_scoped_filter(
                     "$or": [
                         {"thread_id": {"$eq": str(thread_id)}},
                         {"thread_id": {"$exists": False}},
+                        *doc_clauses,
                     ]
                 },
             ]
         }
 
     if active_scope == RetrievalScope.ALL_USER:
+        if doc_clauses:
+            return {
+                "$and": [
+                    user_clause,
+                    {"$or": doc_clauses} if len(doc_clauses) > 1 else doc_clauses[0],
+                ]
+            }
         return user_clause
 
     # Default: RetrievalScope.GLOBAL_ONLY
+    if doc_clauses:
+        return {
+            "$and": [
+                user_clause,
+                {"$or": [{"thread_id": {"$exists": False}}, *doc_clauses]},
+            ]
+        }
     return {
         "$and": [
             user_clause,

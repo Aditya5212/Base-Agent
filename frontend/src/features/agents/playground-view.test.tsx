@@ -372,7 +372,8 @@ describe("PlaygroundView", () => {
   });
 
   it("supports thread documents, media assets, RAG citations with chunk links, and 502 cleanup retry", async () => {
-    const messages: Array<{ role: string; content: string }> = [];
+    const messages: Array<{ role: string; content: string; attachments?: unknown[] }> = [];
+    let selectedDocIds: string[] = [];
     let deleteAttempts = 0;
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -400,12 +401,46 @@ describe("PlaygroundView", () => {
           updated_at: "2026-12-01T10:00:00Z",
         });
       }
+      if (url.endsWith("/chat/thread-rag/details")) {
+        return jsonResponse({
+          id: "thread-rag",
+          user_id: "ui-demo",
+          title: "Conversation",
+          metadata: {},
+          is_pinned: false,
+          is_archived: false,
+          selected_document_ids: selectedDocIds,
+          assets: [],
+        });
+      }
+      if (url.endsWith("/chat/thread-rag/context") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { selected_document_ids: string[] };
+        selectedDocIds = body.selected_document_ids;
+        return jsonResponse({
+          thread_id: "thread-rag",
+          selected_document_ids: selectedDocIds,
+        });
+      }
       if (url.endsWith("/chat/thread-rag/history")) {
         return jsonResponse({
           thread_id: "thread-rag",
           total_messages: messages.length,
           messages: [...messages],
         });
+      }
+      if (url.includes("/chat/assets")) {
+        return jsonResponse([
+          {
+            id: "asset-global-img",
+            thread_id: "other-thread",
+            asset_type: "image",
+            file_name: "global-arch.png",
+            mime_type: "image/png",
+            file_size: 2048,
+            r2_key: "threads/other-thread/global-arch.png",
+            presigned_url: "https://r2.example/global-arch.png",
+          },
+        ]);
       }
       if (url.endsWith("/chat/thread-rag/assets") && (!init?.method || init.method === "GET")) {
         return jsonResponse([
@@ -438,9 +473,45 @@ describe("PlaygroundView", () => {
           ],
         });
       }
+      if (url.includes("/documents?") && url.includes("status_filter=INDEXED")) {
+        return jsonResponse({
+          total: 2,
+          documents: [
+            {
+              id: "doc-t1",
+              thread_id: "thread-rag",
+              file_name: "thread-spec.md",
+              mime_type: "text/markdown",
+              file_size: 400,
+              status: "INDEXED",
+              error_message: null,
+              created_at: "2026-12-01T10:00:00Z",
+              download_url: null,
+            },
+            {
+              id: "doc-g1",
+              thread_id: null,
+              file_name: "global-handbook.md",
+              mime_type: "text/markdown",
+              file_size: 800,
+              status: "INDEXED",
+              error_message: null,
+              created_at: "2026-12-01T09:00:00Z",
+              download_url: null,
+            },
+          ],
+        });
+      }
       if (url.endsWith("/chat/stream") && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { message: string };
-        messages.push({ role: "human", content: body.message });
+        const body = JSON.parse(String(init.body)) as {
+          message: string;
+          attachments?: unknown[];
+        };
+        messages.push({
+          role: "human",
+          content: body.message,
+          attachments: body.attachments ?? [],
+        });
         messages.push({ role: "ai", content: "Grounded answer from [Source 1]." });
 
         const encoder = new TextEncoder();
@@ -500,16 +571,37 @@ describe("PlaygroundView", () => {
 
     await screen.findByText(/Start a conversation/i);
 
-    // Open Knowledge & Assets right drawer
+    // Open Knowledge & Assets right drawer (shows separated Documents & Thread Media + Global registries)
     await user.click(screen.getByRole("button", { name: "Toggle knowledge and assets panel" }));
-    expect(await screen.findByText("thread-spec.md")).toBeInTheDocument();
+    expect(await screen.findByText("global-handbook.md")).toBeInTheDocument();
     expect(screen.getByText("diagram.png")).toBeInTheDocument();
+    expect(await screen.findByText("global-arch.png")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Media or file attachment/i)).not.toBeInTheDocument();
 
-    // Enable Use RAG and send prompt
-    await user.click(screen.getByLabelText("Use RAG"));
+    // Select a Global document into thread context -> shows in context strip above prompt bar
+    await user.click(screen.getByRole("button", { name: "Add to thread" }));
+    expect(
+      await screen.findByRole("button", { name: "Remove context document global-handbook.md" }),
+    ).toBeInTheDocument();
+
+    // Reuse image from Thread Media gallery -> attaches to composer strip
+    await user.click(screen.getByRole("button", { name: "Use in prompt" }));
+    expect(
+      screen.getByRole("button", { name: "Remove attachment diagram.png" }),
+    ).toBeInTheDocument();
+
+    // Open composer '+' attachment menu
+    await user.click(screen.getByRole("button", { name: "Attach files or knowledge" }));
+    expect(screen.getByRole("menuitem", { name: /Add photos & files/i })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Index document for chat/i })).toBeInTheDocument();
+
+    // Use RAG is already checked by adding doc; verify preset dropdown + send prompt
     expect(screen.getByLabelText("RAG preset")).toBeInTheDocument();
     await user.type(screen.getByLabelText("Message to agent"), "What does thread-spec say?");
     await user.click(screen.getByRole("button", { name: "Send" }));
+
+    // Attached image appears right on the human message turn bubble
+    expect(await screen.findByLabelText("Turn attachments")).toBeInTheDocument();
 
     // Cited chunk link (when document_id exists) + fallback inline button (when missing)
     const citedLink = await screen.findByRole("link", {

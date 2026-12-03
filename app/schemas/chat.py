@@ -4,6 +4,34 @@ import uuid
 from pydantic import BaseModel, Field, field_validator
 
 
+class TurnAttachmentItem(BaseModel):
+    """Compact display and resource metadata for an image or document attached to a chat turn."""
+
+    kind: Literal["image", "document"] = Field(..., description="Attachment kind: 'image' or 'document'")
+    id: str = Field(..., min_length=1, description="Unique client or backend resource ID")
+    file_name: str = Field(..., min_length=1, description="Display filename")
+    mime_type: str | None = Field(default=None, description="Optional MIME content type")
+    url: str | None = Field(default=None, description="Viewable or downloadable URL")
+    document_id: str | None = Field(default=None, description="Associated Knowledge Document UUID")
+    asset_id: str | None = Field(default=None, description="Associated ThreadAsset UUID")
+    r2_key: str | None = Field(default=None, description="Cloudflare R2 storage key for refreshing signed URLs")
+    scope: str | None = Field(default=None, description="Origin scope hint (e.g. 'thread', 'global', 'uploaded')")
+
+    @field_validator("url")
+    @classmethod
+    def validate_safe_url(cls, value: str | None) -> str | None:
+        """Rejects unsafe URI schemes such as javascript: before storing or rendering links."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        allowed_prefixes = ("http://", "https://", "/api/", "data:image/")
+        if not cleaned.lower().startswith(allowed_prefixes):
+            raise ValueError("Attachment URL must use http(s), /api/, or data:image/ scheme")
+        return cleaned
+
+
 class ChatRequest(BaseModel):
     """Request payload for sending a message to the agent."""
 
@@ -16,6 +44,14 @@ class ChatRequest(BaseModel):
     images: list[str] = Field(
         default_factory=list,
         description="Optional image URLs, presigned URLs, base64 strings, or R2 keys for multimodal vision input",
+    )
+    document_ids: list[str] = Field(
+        default_factory=list,
+        description="Optional document IDs (e.g. selected from the global registry) to include in RAG context",
+    )
+    attachments: list[TurnAttachmentItem] = Field(
+        default_factory=list,
+        description="Optional metadata describing images/documents attached to this turn for history rendering",
     )
     model: str | None = Field(
         default=None,
@@ -56,6 +92,10 @@ class ChatMessage(BaseModel):
     role: str = Field(..., description="Role of the sender (human, ai, system)")
     content: str = Field(..., description="Message text content")
     id: str | None = Field(default=None, description="Optional message identifier")
+    attachments: list[TurnAttachmentItem] = Field(
+        default_factory=list,
+        description="Uploaded or selected images/documents attached on this message turn",
+    )
 
 
 class ChatResponse(BaseModel):
@@ -91,9 +131,29 @@ class ThreadAssetItem(BaseModel):
     file_name: str = Field(..., description="Original file name")
     mime_type: str = Field(..., description="MIME content type")
     file_size: int = Field(..., description="File size in bytes")
+    r2_key: str | None = Field(default=None, description="Cloudflare R2 storage key")
     presigned_url: str | None = Field(default=None, description="Active presigned download/view URL")
     created_at: str | None = Field(default=None, description="Creation timestamp")
     metadata: dict[str, Any] = Field(default_factory=dict, description="Metadata dictionary")
+
+
+class ThreadContextUpdateRequest(BaseModel):
+    """Request payload for persisting selected global/registry documents into a thread's context."""
+
+    selected_document_ids: list[str] = Field(
+        default_factory=list,
+        description="Ordered list of document UUIDs added to this thread's retrieval context",
+    )
+
+
+class ThreadContextResponse(BaseModel):
+    """Response reflecting the persisted document context attached to a thread."""
+
+    thread_id: str = Field(..., description="Thread ID")
+    selected_document_ids: list[str] = Field(
+        default_factory=list,
+        description="Active document UUIDs attached to this thread",
+    )
 
 
 class ThreadAssetUploadResponse(BaseModel):
@@ -117,6 +177,10 @@ class ThreadDetailsResponse(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict, description="Thread metadata dictionary")
     is_pinned: bool = Field(default=False, description="Whether thread is pinned")
     is_archived: bool = Field(default=False, description="Whether thread is archived")
+    selected_document_ids: list[str] = Field(
+        default_factory=list,
+        description="Document UUIDs explicitly added from the global/user library to this thread",
+    )
     assets: list[ThreadAssetItem] = Field(default_factory=list, description="Uploaded images and documents in this thread")
 
 

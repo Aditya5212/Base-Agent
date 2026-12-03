@@ -28,6 +28,7 @@ def cross_query_reciprocal_rank_fusion(
     multi_hit_bonus: float = 0.05,
     active_thread_id: str | None = None,
     thread_boost: float = 0.05,
+    selected_document_ids: list[str] | None = None,
 ) -> list[Document]:
     """Fuses documents retrieved across multiple queries using reciprocal rank fusion with multi-query bonuses.
 
@@ -62,13 +63,19 @@ def cross_query_reciprocal_rank_fusion(
             bonus = (len(queries_matched) - 1) * multi_hit_bonus
             fused_scores[fp] += bonus
 
-    # Apply active thread bonus to prioritize conversation-specific knowledge
+    # Apply active thread / explicit selection bonus to prioritize conversation-specific knowledge
+    selected_set = {str(doc_id) for doc_id in (selected_document_ids or []) if str(doc_id).strip()}
     for fp, doc in doc_registry.items():
         doc_thread = doc.metadata.get("thread_id")
+        doc_id_str = str(doc.metadata.get("document_id") or "")
         if active_thread_id and doc_thread == active_thread_id:
             fused_scores[fp] += thread_boost
             doc.metadata["is_thread_document"] = True
             doc.metadata["retrieval_scope"] = "thread"
+        elif doc_id_str and doc_id_str in selected_set:
+            fused_scores[fp] += thread_boost
+            doc.metadata["is_thread_document"] = True
+            doc.metadata["retrieval_scope"] = "selected"
         else:
             doc.metadata["is_thread_document"] = False
             doc.metadata["retrieval_scope"] = "global" if not doc_thread else "other_thread"
@@ -95,6 +102,7 @@ async def multi_query_hybrid_search(
     top_k_final: int = 8,
     thread_id: str | None = None,
     scope: Any = None,
+    selected_document_ids: list[str] | None = None,
 ) -> list[Document]:
     """Executes parallel hybrid search for an agent-provided list of queries and fuses the results.
 
@@ -105,6 +113,7 @@ async def multi_query_hybrid_search(
         top_k_final: Maximum number of fused documents to return.
         thread_id: Optional conversation thread ID for thread-aware retrieval scoping.
         scope: Optional explicit RetrievalScope.
+        selected_document_ids: Optional explicit document UUIDs added to thread context.
 
     Returns:
         Ranked and deduplicated list of fused Document objects.
@@ -123,6 +132,7 @@ async def multi_query_hybrid_search(
             filter_dict={"user_id": user_id},
             thread_id=thread_id,
             scope=scope,
+            selected_document_ids=selected_document_ids,
         )
         for q in cleaned_queries
     ]
@@ -145,4 +155,5 @@ async def multi_query_hybrid_search(
         query_results=query_results,
         top_k=top_k_final,
         active_thread_id=thread_id,
+        selected_document_ids=selected_document_ids,
     )

@@ -25,6 +25,7 @@ import {
 import { AppShell } from "@/components/layout/app-shell";
 import { StatusBadge } from "@/components/layout/status-badge";
 import { useLiveAnnouncer } from "@/components/providers";
+import { InfoHint } from "@/components/ui/info-hint";
 import { readRecentThreads, type RecentThreadEntry } from "@/features/agents/recent-threads";
 import { useMockAuth } from "@/features/auth/mock-auth-context";
 import { ApiError } from "@/lib/api/client";
@@ -70,11 +71,12 @@ function KnowledgeLibrarySession() {
   const { identity, isReady } = useMockAuth();
   const { announce } = useLiveAnnouncer();
 
-  const [activeTab, setActiveTab] = useState<InventoryTab>("global");
+  const [activeTab, setActiveTab] = useState<InventoryTab>("all");
   const [threadFilterInput, setThreadFilterInput] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [docsOffset, setDocsOffset] = useState(0);
   const [showSearchSandbox, setShowSearchSandbox] = useState(false);
   const [inspectedDoc, setInspectedDoc] = useState<{
     documentId: string;
@@ -106,7 +108,7 @@ function KnowledgeLibrarySession() {
     search: debouncedSearch || undefined,
     statusFilter: statusFilter || undefined,
     limit: DOCUMENT_PAGE_SIZE,
-    offset: 0,
+    offset: docsOffset,
   });
 
   const retryMutation = useRetryDocument();
@@ -262,32 +264,41 @@ function KnowledgeLibrarySession() {
         {/* Scope Tabs & Filters */}
         <section className="flex flex-col gap-3 rounded-lg border border-slate-200 bg-white p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div role="tablist" aria-label="Document scope" className="flex flex-wrap gap-1.5">
-              {(
-                [
-                  { id: "global", label: "Global library" },
-                  { id: "all", label: "All tenant docs" },
-                  { id: "thread", label: "By thread" },
-                ] as const
-              ).map((tab) => {
-                const selected = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`rounded-md border px-3 py-1.5 text-xs font-medium ${
-                      selected
-                        ? "border-indigo-300 bg-indigo-50 text-indigo-700"
-                        : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
+            <div className="flex flex-wrap items-center gap-2">
+              <div role="tablist" aria-label="Document scope" className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: "all", label: "All documents" },
+                    { id: "global", label: "Global library" },
+                    { id: "thread", label: "By thread" },
+                  ] as const
+                ).map((tab) => {
+                  const selected = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => {
+                        setActiveTab(tab.id);
+                        setDocsOffset(0);
+                      }}
+                      className={`rounded-md border px-3 py-1.5 text-xs font-medium ${
+                        selected
+                          ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                          : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <InfoHint
+                label="About library scope tabs"
+                description="Global library shows shared documents (thread_id=global); All tenant docs lists everything you own; By thread filters strictly to one conversation."
+              />
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -301,7 +312,10 @@ function KnowledgeLibrarySession() {
                     type="text"
                     list="kb-filter-thread-list"
                     value={threadFilterInput}
-                    onChange={(e) => setThreadFilterInput(e.target.value)}
+                    onChange={(e) => {
+                      setThreadFilterInput(e.target.value);
+                      setDocsOffset(0);
+                    }}
                     placeholder="Enter Thread ID..."
                     className="w-52 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
                   />
@@ -329,20 +343,26 @@ function KnowledgeLibrarySession() {
                   id="kb-search-filename"
                   type="search"
                   value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
+                  onChange={(e) => {
+                    setSearchInput(e.target.value);
+                    setDocsOffset(0);
+                  }}
                   placeholder="Filter filename..."
                   className="w-48 rounded-md border border-slate-300 bg-white py-1.5 pr-2.5 pl-8 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
                 />
               </div>
 
-              <div>
+              <div className="flex items-center gap-1.5">
                 <label htmlFor="kb-status-filter" className="sr-only">
                   Status filter
                 </label>
                 <select
                   id="kb-status-filter"
                   value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
+                  onChange={(e) => {
+                    setStatusFilter(e.target.value);
+                    setDocsOffset(0);
+                  }}
                   className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
                 >
                   <option value="">All statuses</option>
@@ -351,6 +371,11 @@ function KnowledgeLibrarySession() {
                   <option value="PENDING">PENDING</option>
                   <option value="FAILED">FAILED</option>
                 </select>
+                <InfoHint
+                  label="About document statuses"
+                  description="PENDING = queued; PARSING = splitting/embedding (auto-polled); INDEXED = ready for search & citations; FAILED = processing error (use Retry)."
+                  align="right"
+                />
               </div>
             </div>
           </div>
@@ -572,8 +597,33 @@ function KnowledgeLibrarySession() {
                   })}
                 </tbody>
               </table>
-              <div className="border-t border-slate-200 bg-slate-50 px-4 py-2 text-[11px] text-slate-500">
-                Showing {docs.length} of {totalDocs} matching document(s)
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-4 py-2 text-[11px] text-slate-500">
+                <span>
+                  Showing {docsOffset + 1}–{docsOffset + docs.length} of {totalDocs} matching
+                  document(s)
+                </span>
+                {totalDocs > DOCUMENT_PAGE_SIZE && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={docsOffset === 0}
+                      onClick={() =>
+                        setDocsOffset((prev) => Math.max(0, prev - DOCUMENT_PAGE_SIZE))
+                      }
+                      className="rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      disabled={docsOffset + DOCUMENT_PAGE_SIZE >= totalDocs}
+                      onClick={() => setDocsOffset((prev) => prev + DOCUMENT_PAGE_SIZE)}
+                      className="rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                    >
+                      Next
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}

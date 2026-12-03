@@ -1,9 +1,9 @@
 """Chat endpoints with persistent PostgreSQL short-term memory, multimodal image support, and thread assets."""
 
 import logging
-from typing import Any
+from typing import Any, Literal
 import uuid
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import BaseMessage
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,8 +19,11 @@ from app.schemas.chat import (
     StreamEvent,
     ThreadAssetItem,
     ThreadAssetUploadResponse,
+    ThreadContextResponse,
+    ThreadContextUpdateRequest,
     ThreadDetailsResponse,
     ThreadHistoryResponse,
+    TurnAttachmentItem,
 )
 from app.schemas.agent import ToolSpec
 from app.services.agent import execute_agent, stream_agent_events
@@ -32,6 +35,8 @@ from app.services.thread_service import (
     delete_thread_cascade,
     get_or_create_thread,
     get_thread_assets_with_signed_urls,
+    get_user_assets_with_signed_urls,
+    update_thread_selected_documents,
     verify_thread_ownership,
 )
 
@@ -41,6 +46,61 @@ router = APIRouter(prefix="/chat", tags=["Chat & Memory"])
 
 # Maximum allowed thread-asset upload size: 10 MB
 MAX_ASSET_SIZE_BYTES = 10 * 1024 * 1024
+
+
+def _extract_message_text(msg: BaseMessage) -> str:
+    """Extracts readable plain text from either string or multimodal list message content."""
+    raw_content = getattr(msg, "content", "")
+    if isinstance(raw_content, list):
+        parts = [
+            str(item.get("text", ""))
+            for item in raw_content
+            if isinstance(item, dict) and item.get("type") == "text" and item.get("text")
+        ]
+        if parts:
+            return "\n".join(parts)
+    text_prop = getattr(msg, "text", None)
+    if isinstance(text_prop, str) and text_prop:
+        return text_prop
+    return str(raw_content)
+
+
+def _extract_turn_attachments(msg: BaseMessage) -> list[TurnAttachmentItem]:
+    """Extracts persisted per-turn attachment metadata or multimodal image URLs."""
+    extra = getattr(msg, "additional_kwargs", None) or {}
+    raw_attachments = extra.get("turn_attachments")
+    items: list[TurnAttachmentItem] = []
+
+    if isinstance(raw_attachments, list):
+        for entry in raw_attachments:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                items.append(TurnAttachmentItem.model_validate(entry))
+            except Exception:
+                continue
+
+    if items:
+        return items
+
+    raw_content = getattr(msg, "content", None)
+    if isinstance(raw_content, list):
+        for idx, block in enumerate(raw_content, 1):
+            if not isinstance(block, dict) or block.get("type") != "image_url":
+                continue
+            url = (block.get("image_url") or {}).get("url")
+            if isinstance(url, str) and url:
+                file_name = "Attached image" if url.startswith("data:") else (url.split("?")[0].rsplit("/", 1)[-1] or f"image-{idx}")
+                items.append(
+                    TurnAttachmentItem(
+                        kind="image",
+                        id=f"img-{idx}",
+                        file_name=file_name,
+                        url=url,
+                        scope="turn",
+                    )
+                )
+    return items
 
 
 def _map_message_to_schema(msg: BaseMessage) -> ChatMessage:
@@ -55,13 +115,26 @@ def _map_message_to_schema(msg: BaseMessage) -> ChatMessage:
     else:
         display_role = role
 
-    content = getattr(msg, "text", None) or str(msg.content)
-
     return ChatMessage(
         role=display_role,
-        content=content,
+        content=_extract_message_text(msg),
         id=getattr(msg, "id", None),
+        attachments=_extract_turn_attachments(msg),
     )
+
+
+async def _hydrate_chat_message(msg: BaseMessage) -> ChatMessage:
+    """Maps a LangChain BaseMessage to ChatMessage and refreshes signed attachment URLs."""
+    mapped = _map_message_to_schema(msg)
+    for item in mapped.attachments:
+        if item.kind == "document" and item.document_id and not item.url:
+            item.url = f"/api/v1/documents/{item.document_id}/download?inline=true"
+        elif item.r2_key:
+            try:
+                item.url = await r2_storage_service.generate_presigned_url(item.r2_key)
+            except Exception:
+                item.url = item.url or r2_storage_service.get_public_url(item.r2_key)
+    return mapped
 
 
 def _prepare_turn_agent_config(agent_config: Any, chat_request: ChatRequest) -> Any:
@@ -80,6 +153,11 @@ def _prepare_turn_agent_config(agent_config: Any, chat_request: ChatRequest) -> 
                         t.enabled = True
     elif chat_request.use_rag and not any(t.enabled for t in resolved.tools):
         resolved.tools.append(ToolSpec(tool_id="hybrid_document_search", enabled=True))
+        resolved.tools.append(ToolSpec(tool_id="read_document_chunks", enabled=True))
+    elif chat_request.use_rag:
+        enabled_ids = {t.tool_id for t in resolved.tools if t.enabled}
+        if "read_document_chunks" not in enabled_ids:
+            resolved.tools.append(ToolSpec(tool_id="read_document_chunks", enabled=True))
     return resolved
 
 
@@ -125,6 +203,8 @@ async def chat(
             thread_id=chat_request.thread_id,
             user_id=effective_user_id,
             images=chat_request.images,
+            document_ids=chat_request.document_ids,
+            attachments=chat_request.attachments,
             model=chat_request.model,
             use_rag=chat_request.use_rag,
             rag_preset=chat_request.rag_preset,
@@ -227,6 +307,8 @@ async def chat_stream(
                 thread_id=chat_request.thread_id,
                 user_id=effective_user_id,
                 images=chat_request.images,
+                document_ids=chat_request.document_ids,
+                attachments=chat_request.attachments,
                 model=chat_request.model,
                 use_rag=chat_request.use_rag,
                 rag_preset=chat_request.rag_preset,
@@ -359,6 +441,33 @@ async def upload_thread_asset(
 
 
 @router.get(
+    "/assets",
+    response_model=list[ThreadAssetItem],
+    summary="List uploaded media and assets across all user threads",
+    description="Retrieves uploaded images/assets owned by the authenticated user across conversations for global selection.",
+)
+async def list_user_assets(
+    asset_type: Literal["image", "document"] | None = Query(
+        default=None,
+        description="Optional filter ('image' or 'document')",
+    ),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_user: UserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[ThreadAssetItem]:
+    """Returns uploaded assets owned by the authenticated user across all threads."""
+    raw_assets = await get_user_assets_with_signed_urls(
+        user_id=current_user.user_id,
+        asset_type=asset_type,
+        limit=limit,
+        offset=offset,
+        db=db,
+    )
+    return [ThreadAssetItem(**a) for a in raw_assets]
+
+
+@router.get(
     "/{thread_id}/assets",
     response_model=list[ThreadAssetItem],
     summary="List uploaded assets for a conversation thread",
@@ -382,11 +491,45 @@ async def list_thread_assets(
     return [ThreadAssetItem(**a) for a in raw_assets]
 
 
+@router.put(
+    "/{thread_id}/context",
+    response_model=ThreadContextResponse,
+    summary="Update documents selected into a thread's context",
+    description="Persists selected global/library document IDs attached to the conversation thread.",
+)
+async def update_thread_context(
+    thread_id: str,
+    payload: ThreadContextUpdateRequest,
+    current_user: UserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ThreadContextResponse:
+    """Persists the list of global/registry document UUIDs selected into this thread's context."""
+    await verify_thread_ownership(
+        db,
+        thread_id=thread_id,
+        user_id=current_user.user_id,
+        is_admin=current_user.is_admin,
+        allow_missing=True,
+        check_deleting=True,
+    )
+    updated_ids = await update_thread_selected_documents(
+        db,
+        thread_id=thread_id,
+        user_id=current_user.user_id,
+        selected_document_ids=payload.selected_document_ids,
+        is_admin=current_user.is_admin,
+    )
+    return ThreadContextResponse(
+        thread_id=thread_id,
+        selected_document_ids=updated_ids,
+    )
+
+
 @router.get(
     "/{thread_id}/details",
     response_model=ThreadDetailsResponse,
     summary="Get conversation thread details and metadata",
-    description="Returns thread metadata, title, and all active uploaded assets.",
+    description="Returns thread metadata, title, selected context documents, and active uploaded assets.",
 )
 async def get_thread_details(
     thread_id: str,
@@ -404,14 +547,18 @@ async def get_thread_details(
     )
     raw_assets = await get_thread_assets_with_signed_urls(thread_id, db=db)
     asset_items = [ThreadAssetItem(**a) for a in raw_assets]
+    metadata = thread.metadata_json or {}
+    raw_selected = metadata.get("selected_document_ids") if isinstance(metadata, dict) else []
+    selected_document_ids = [str(item) for item in raw_selected] if isinstance(raw_selected, list) else []
 
     return ThreadDetailsResponse(
         id=thread.id,
         user_id=thread.user_id,
         title=thread.title,
-        metadata=thread.metadata_json or {},
+        metadata=metadata,
         is_pinned=thread.is_pinned,
         is_archived=thread.is_archived,
+        selected_document_ids=selected_document_ids,
         assets=asset_items,
     )
 
@@ -438,7 +585,7 @@ async def get_history(
     )
     try:
         raw_messages = await get_thread_messages(thread_id)
-        chat_messages = [_map_message_to_schema(m) for m in raw_messages]
+        chat_messages = [await _hydrate_chat_message(m) for m in raw_messages]
 
         return ThreadHistoryResponse(
             thread_id=thread_id,

@@ -15,26 +15,39 @@ from __future__ import annotations
 
 import logging
 from typing import Literal
+import uuid
 
 from langchain_core.tools import BaseTool, tool
+from sqlalchemy import func, select
 
+import app.core.database as database_module
 from app.core.rag.factory import get_provider
 from app.core.rag.protocols import RetrievalQuery
 from app.core.rag.workspace import thread_workspace, user_workspace
 from app.core.rag_config import get_rag_config
+from app.models.document import Document as OrmDocument, DocumentChunk, DocumentStatus
 from app.services.multi_query import multi_query_hybrid_search
 from app.services.retrieval_service import query_graph_rag_dual_layer
 from app.services.retriever import hybrid_search
 
 logger = logging.getLogger(__name__)
 
+# ---- Constants -----------------------------------------------------------
+
+DEFAULT_CHUNK_READ_LIMIT = 10  # Default page size for sequential document exploration
+MAX_CHUNK_READ_LIMIT = 20  # Caps single tool response tokens to avoid context overflow
+
 
 # ---------------------------------------------------------------------------
 # Exploitation Tool 1: Hybrid Document Search (PGVector + PostgreSQL FTS + RRF)
 # ---------------------------------------------------------------------------
 
-def make_hybrid_search_tool(user_id: str, thread_id: str | None = None) -> BaseTool:
-    """Returns a hybrid_document_search tool pre-bound to *user_id* and optional *thread_id*.
+def make_hybrid_search_tool(
+    user_id: str,
+    thread_id: str | None = None,
+    selected_document_ids: list[str] | None = None,
+) -> BaseTool:
+    """Returns a hybrid_document_search tool pre-bound to *user_id*, *thread_id*, and *selected_document_ids*.
 
     Targeted precision retrieval combining Dense vector search with Sparse keyword FTS via RRF.
     Best for finding specific factual answers, code references, numbers, or exact quotes for a single query.
@@ -61,12 +74,15 @@ def make_hybrid_search_tool(user_id: str, thread_id: str | None = None) -> BaseT
         """
         try:
             rag_cfg = get_rag_config(preset)
-            fused_docs = await hybrid_search(
-                query=query,
-                config=rag_cfg,
-                filter_dict={"user_id": user_id},
-                thread_id=thread_id,
-            )
+            search_kwargs: dict[str, object] = {
+                "query": query,
+                "config": rag_cfg,
+                "filter_dict": {"user_id": user_id},
+                "thread_id": thread_id,
+            }
+            if selected_document_ids:
+                search_kwargs["selected_document_ids"] = list(selected_document_ids)
+            fused_docs = await hybrid_search(**search_kwargs)  # type: ignore[arg-type]
             if not fused_docs:
                 return f"No relevant documents found in knowledge base for query: '{query}'."
 
@@ -142,8 +158,12 @@ def make_graph_rag_tool(user_id: str, thread_id: str | None = None) -> BaseTool:
 # Exploration Tool: Multi-Query Search (Agent-Provided Queries Array)
 # ---------------------------------------------------------------------------
 
-def make_multi_query_search_tool(user_id: str, thread_id: str | None = None) -> BaseTool:
-    """Returns a multi_query_search tool pre-bound to *user_id* and optional *thread_id*.
+def make_multi_query_search_tool(
+    user_id: str,
+    thread_id: str | None = None,
+    selected_document_ids: list[str] | None = None,
+) -> BaseTool:
+    """Returns a multi_query_search tool pre-bound to *user_id*, *thread_id*, and *selected_document_ids*.
 
     Exploration tool that accepts a list of distinct queries from the agent, executes parallel
     hybrid retrievals across all queries, and fuses the results using cross-query RRF.
@@ -174,13 +194,16 @@ def make_multi_query_search_tool(user_id: str, thread_id: str | None = None) -> 
             if not cleaned:
                 return "Error: At least one non-empty query string must be provided in 'queries'."
 
-            fused_docs = await multi_query_hybrid_search(
-                queries=cleaned,
-                user_id=user_id,
-                preset=preset,
-                top_k_final=top_k,
-                thread_id=thread_id,
-            )
+            mq_kwargs: dict[str, object] = {
+                "queries": cleaned,
+                "user_id": user_id,
+                "preset": preset,
+                "top_k_final": top_k,
+                "thread_id": thread_id,
+            }
+            if selected_document_ids:
+                mq_kwargs["selected_document_ids"] = list(selected_document_ids)
+            fused_docs = await multi_query_hybrid_search(**mq_kwargs)  # type: ignore[arg-type]
 
             if not fused_docs:
                 return (
@@ -215,30 +238,191 @@ def make_multi_query_search_tool(user_id: str, thread_id: str | None = None) -> 
     return multi_query_search
 
 
+def make_read_document_chunks_tool(
+    user_id: str,
+    thread_id: str | None = None,
+    selected_document_ids: list[str] | None = None,
+) -> BaseTool:
+    """Returns a read_document_chunks tool pre-bound to *user_id* for sequential document inspection."""
+
+    @tool
+    async def read_document_chunks(
+        document_id: str | None = None,
+        start_chunk: int = 0,
+        limit: int = DEFAULT_CHUNK_READ_LIMIT,
+    ) -> str:
+        """Reads sequential ordered chunks of an indexed document so you can explore its full contents page by page.
+
+        Use this tool when the user asks to explore, summarize, or audit an entire document rather than searching one phrase.
+        Pass `document_id` (from the Knowledge Base context header). Omit `document_id` to inspect the active selected/thread documents.
+
+        Args:
+            document_id: UUID of the document to read. If omitted, reads the first active selected or thread document.
+            start_chunk: Zero-based starting chunk index (default 0).
+            limit: Number of consecutive chunks to return (1 to 20, default 10).
+
+        Returns:
+            Ordered document chunks with indices, total_chunks, section headers, and text.
+        """
+        clamped_limit = max(1, min(int(limit), MAX_CHUNK_READ_LIMIT))
+        clamped_start = max(0, int(start_chunk))
+
+        try:
+            async with database_module.AsyncSessionLocal() as session:
+                target_doc: OrmDocument | None = None
+                if document_id and document_id.strip():
+                    try:
+                        parsed_id = uuid.UUID(document_id.strip())
+                    except ValueError:
+                        return f"Invalid document_id '{document_id}'. Expected a valid UUID."
+                    res = await session.execute(
+                        select(OrmDocument).where(
+                            OrmDocument.id == parsed_id,
+                            OrmDocument.user_id == user_id,
+                        )
+                    )
+                    target_doc = res.scalar_one_or_none()
+                    if not target_doc:
+                        return f"Document '{document_id}' was not found or is not accessible."
+                else:
+                    candidate_uuids: list[uuid.UUID] = []
+                    for raw_id in selected_document_ids or []:
+                        try:
+                            candidate_uuids.append(uuid.UUID(str(raw_id).strip()))
+                        except ValueError:
+                            continue
+
+                    # Prioritize explicitly selected docs -> thread-local docs -> global docs
+                    if candidate_uuids:
+                        res = await session.execute(
+                            select(OrmDocument)
+                            .where(
+                                OrmDocument.user_id == user_id,
+                                OrmDocument.status == DocumentStatus.INDEXED,
+                                OrmDocument.id.in_(candidate_uuids),
+                            )
+                            .order_by(OrmDocument.created_at.desc())
+                            .limit(1)
+                        )
+                        target_doc = res.scalar_one_or_none()
+
+                    if target_doc is None and thread_id:
+                        res = await session.execute(
+                            select(OrmDocument)
+                            .where(
+                                OrmDocument.user_id == user_id,
+                                OrmDocument.status == DocumentStatus.INDEXED,
+                                OrmDocument.thread_id == thread_id,
+                            )
+                            .order_by(OrmDocument.created_at.desc())
+                            .limit(1)
+                        )
+                        target_doc = res.scalar_one_or_none()
+
+                    if target_doc is None:
+                        res = await session.execute(
+                            select(OrmDocument)
+                            .where(
+                                OrmDocument.user_id == user_id,
+                                OrmDocument.status == DocumentStatus.INDEXED,
+                                OrmDocument.thread_id.is_(None),
+                            )
+                            .order_by(OrmDocument.created_at.desc())
+                            .limit(1)
+                        )
+                        target_doc = res.scalar_one_or_none()
+
+                    if not target_doc:
+                        return "No indexed documents are available for this thread or user."
+
+                count_res = await session.execute(
+                    select(func.count(DocumentChunk.id)).where(
+                        DocumentChunk.document_id == target_doc.id
+                    )
+                )
+                total_chunks = int(count_res.scalar_one() or 0)
+                if total_chunks == 0:
+                    return f'Document "{target_doc.file_name}" ({target_doc.id}) currently has 0 indexed chunks (status={target_doc.status.value}).'
+
+                chunk_res = await session.execute(
+                    select(DocumentChunk)
+                    .where(DocumentChunk.document_id == target_doc.id)
+                    .order_by(DocumentChunk.chunk_index.asc())
+                    .offset(clamped_start)
+                    .limit(clamped_limit)
+                )
+                chunks = list(chunk_res.scalars().all())
+                if not chunks:
+                    return (
+                        f'Document "{target_doc.file_name}" ({target_doc.id}) has {total_chunks} total chunks '
+                        f"(valid indices 0..{total_chunks - 1}); start_chunk={clamped_start} is past the end."
+                    )
+
+                lines = [
+                    f'=== Document "{target_doc.file_name}" (id={target_doc.id}) | chunks {chunks[0].chunk_index}..{chunks[-1].chunk_index} of {total_chunks} ==='
+                ]
+                for chunk in chunks:
+                    meta = chunk.metadata_json or {}
+                    headers = [str(v) for k, v in meta.items() if str(k).startswith("header_") and v]
+                    sec = f" | Section: {' > '.join(headers)}" if headers else ""
+                    lines.append(f"[Chunk {chunk.chunk_index}/{total_chunks - 1}{sec}]\n{chunk.content.strip()}")
+                return "\n\n---\n\n".join(lines)
+        except Exception as exc:
+            logger.error("read_document_chunks failed: %s", exc, exc_info=True)
+            return f"Error reading document chunks: {exc}"
+
+    return read_document_chunks
+
+
 # ---------------------------------------------------------------------------
 # Factory Aggregators & Lookup Helpers
 # ---------------------------------------------------------------------------
 
-def get_user_rag_tools(user_id: str, thread_id: str | None = None) -> list[BaseTool]:
-    """Returns the modular RAG research tools bound to the specified *user_id* and optional *thread_id*.
+def get_user_rag_tools(
+    user_id: str,
+    thread_id: str | None = None,
+    selected_document_ids: list[str] | None = None,
+) -> list[BaseTool]:
+    """Returns the modular RAG research tools bound to the specified *user_id*, *thread_id*, and *selected_document_ids*.
 
     Includes:
     - Exploitation: hybrid_document_search, graph_rag_search
     - Exploration: multi_query_search
     """
     return [
-        make_hybrid_search_tool(user_id=user_id, thread_id=thread_id),
+        make_hybrid_search_tool(
+            user_id=user_id,
+            thread_id=thread_id,
+            selected_document_ids=selected_document_ids,
+        ),
         make_graph_rag_tool(user_id=user_id, thread_id=thread_id),
-        make_multi_query_search_tool(user_id=user_id, thread_id=thread_id),
+        make_multi_query_search_tool(
+            user_id=user_id,
+            thread_id=thread_id,
+            selected_document_ids=selected_document_ids,
+        ),
     ]
 
 
-def get_user_rag_tool_map(user_id: str, thread_id: str | None = None) -> dict[str, BaseTool]:
+def get_user_rag_tool_map(
+    user_id: str,
+    thread_id: str | None = None,
+    selected_document_ids: list[str] | None = None,
+) -> dict[str, BaseTool]:
     """Returns a dictionary mapping tool names and standard aliases to pre-bound tool instances."""
-    tools = get_user_rag_tools(user_id=user_id, thread_id=thread_id)
+    tools = get_user_rag_tools(
+        user_id=user_id,
+        thread_id=thread_id,
+        selected_document_ids=selected_document_ids,
+    )
+    read_chunks_tool = make_read_document_chunks_tool(
+        user_id=user_id,
+        thread_id=thread_id,
+        selected_document_ids=selected_document_ids,
+    )
     tool_map: dict[str, BaseTool] = {}
 
-    for t in tools:
+    for t in [*tools, read_chunks_tool]:
         tool_map[t.name] = t
 
     # Helpful aliases for workflow and agent resolution
@@ -258,5 +442,8 @@ def get_user_rag_tool_map(user_id: str, thread_id: str | None = None) -> dict[st
         tool_map["multi_query"] = multi_query_tool
         tool_map["multiquery"] = multi_query_tool
         tool_map["parallel_search"] = multi_query_tool
+
+    tool_map["inspect_document"] = read_chunks_tool
+    tool_map["read_document"] = read_chunks_tool
 
     return tool_map

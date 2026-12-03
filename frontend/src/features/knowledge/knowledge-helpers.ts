@@ -139,6 +139,16 @@ export function buildDocumentInspectHref(
 }
 
 /**
+ * Normalizes a saved preset config value into a supported `RagPreset`.
+ */
+export function normalizeRagPreset(raw?: unknown): RagPreset {
+  if (raw === "high_precision" || raw === "high_recall" || raw === "balanced") {
+    return raw;
+  }
+  return "balanced";
+}
+
+/**
  * Triggers a browser file download from an authenticated Blob response.
  */
 export function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
@@ -150,4 +160,13 @@ export function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
   anchor.click();
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+/**
+ * Opens an authenticated inline Blob preview in a new browser tab.
+ */
+export function openBrowserBlobPreview(blob: Blob): void {
+  const objectUrl = URL.createObjectURL(blob);
+  window.open(objectUrl, "_blank", "noopener,noreferrer");
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
 }

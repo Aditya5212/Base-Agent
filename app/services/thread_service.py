@@ -215,20 +215,8 @@ async def get_thread_assets(db: AsyncSession, thread_id: str) -> list[ThreadAsse
     return list(res.scalars().all())
 
 
-async def get_thread_assets_with_signed_urls(
-    thread_id: str,
-    db: AsyncSession | None = None,
-) -> list[dict[str, Any]]:
-    """Fetches thread assets and generates fresh presigned download URLs for each.
-
-    Can be called with an existing session or will open an isolated session.
-    """
-    if db is None:
-        async with AsyncSessionLocal() as session:
-            assets = await get_thread_assets(session, thread_id)
-    else:
-        assets = await get_thread_assets(db, thread_id)
-
+async def _serialize_assets_with_urls(assets: list[ThreadAsset]) -> list[dict[str, Any]]:
+    """Formats ThreadAsset ORM objects with fresh Cloudflare R2 presigned URLs."""
     results: list[dict[str, Any]] = []
     for asset in assets:
         try:
@@ -247,10 +235,125 @@ async def get_thread_assets_with_signed_urls(
             "r2_key": asset.r2_key,
             "presigned_url": url,
             "created_at": asset.created_at.isoformat() if asset.created_at else None,
-            "metadata": asset.metadata_json,
+            "metadata": asset.metadata_json or {},
         })
-
     return results
+
+
+async def get_thread_assets_with_signed_urls(
+    thread_id: str,
+    db: AsyncSession | None = None,
+) -> list[dict[str, Any]]:
+    """Fetches thread assets and generates fresh presigned download URLs for each.
+
+    Can be called with an existing session or will open an isolated session.
+    """
+    if db is None:
+        async with AsyncSessionLocal() as session:
+            assets = await get_thread_assets(session, thread_id)
+    else:
+        assets = await get_thread_assets(db, thread_id)
+
+    return await _serialize_assets_with_urls(assets)
+
+
+async def get_user_assets_with_signed_urls(
+    user_id: str,
+    asset_type: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    db: AsyncSession | None = None,
+) -> list[dict[str, Any]]:
+    """Fetches uploaded media/assets owned by a user across all threads (global media registry)."""
+    stmt = select(ThreadAsset).where(ThreadAsset.user_id == user_id)
+    if asset_type:
+        stmt = stmt.where(ThreadAsset.asset_type == asset_type)
+    stmt = stmt.order_by(ThreadAsset.created_at.desc()).limit(limit).offset(offset)
+
+    if db is None:
+        async with AsyncSessionLocal() as session:
+            res = await session.execute(stmt)
+            assets = list(res.scalars().all())
+    else:
+        res = await db.execute(stmt)
+        assets = list(res.scalars().all())
+
+    return await _serialize_assets_with_urls(assets)
+
+
+async def get_thread_selected_document_ids(
+    thread_id: str,
+    db: AsyncSession | None = None,
+) -> list[str]:
+    """Reads persisted selected_document_ids stored on a Thread's metadata_json."""
+    if db is None:
+        async with AsyncSessionLocal() as session:
+            thread = await session.get(Thread, thread_id)
+    else:
+        thread = await db.get(Thread, thread_id)
+
+    if not thread or not isinstance(thread.metadata_json, dict):
+        return []
+    raw_ids = thread.metadata_json.get("selected_document_ids")
+    if not isinstance(raw_ids, list):
+        return []
+    return [str(item) for item in raw_ids if str(item).strip()]
+
+
+async def update_thread_selected_documents(
+    db: AsyncSession,
+    thread_id: str,
+    user_id: str,
+    selected_document_ids: list[str],
+    is_admin: bool = False,
+) -> list[str]:
+    """Validates ownership and persists selected_document_ids on the Thread record."""
+    from app.models.document import Document
+
+    thread = await verify_thread_admission(
+        db,
+        thread_id=thread_id,
+        user_id=user_id,
+        is_admin=is_admin,
+        for_share=True,
+    )
+
+    cleaned_uuids: list[uuid.UUID] = []
+    seen: set[str] = set()
+    for raw_id in selected_document_ids:
+        stripped = str(raw_id).strip()
+        if not stripped or stripped in seen:
+            continue
+        try:
+            parsed = uuid.UUID(stripped)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid document UUID '{stripped}'.",
+            ) from exc
+        seen.add(stripped)
+        cleaned_uuids.append(parsed)
+
+    valid_ids: list[str] = []
+    if cleaned_uuids:
+        doc_stmt = select(Document.id).where(Document.id.in_(cleaned_uuids))
+        if not is_admin:
+            doc_stmt = doc_stmt.where(Document.user_id == user_id)
+        doc_res = await db.execute(doc_stmt)
+        allowed_set = {str(row_id) for row_id in doc_res.scalars().all()}
+        missing = [str(uid) for uid in cleaned_uuids if str(uid) not in allowed_set]
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Document(s) not found or not accessible: {', '.join(missing)}",
+            )
+        valid_ids = [str(uid) for uid in cleaned_uuids]
+
+    meta = dict(getattr(thread, "metadata_json", None) or {})
+    meta["selected_document_ids"] = valid_ids
+    thread.metadata_json = meta
+    await db.commit()
+    return valid_ids
 
 
 def format_thread_assets_context(assets: list[dict[str, Any]]) -> str:

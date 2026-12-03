@@ -9,6 +9,8 @@ services:
       - "8000:8000"
     env_file:
       - .env
+    environment:
+      USE_TASKIQ_WORKER: "true"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
       interval: 30s
@@ -25,6 +27,8 @@ services:
     command: ["taskiq", "worker", "app.core.taskiq:broker", "app.tasks.document_tasks"]
     env_file:
       - .env
+    environment:
+      USE_TASKIQ_WORKER: "true"
     depends_on:
       api:
         condition: service_healthy

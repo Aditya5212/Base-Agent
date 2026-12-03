@@ -108,6 +108,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/assets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List uploaded media and assets across all user threads
+         * @description Retrieves uploaded images/assets owned by the authenticated user across conversations for global selection.
+         */
+        get: operations["list_user_assets_api_v1_chat_assets_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/{thread_id}/context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update documents selected into a thread's context
+         * @description Persists selected global/library document IDs attached to the conversation thread.
+         */
+        put: operations["update_thread_context_api_v1_chat__thread_id__context_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/{thread_id}/details": {
         parameters: {
             query?: never;
@@ -117,7 +157,7 @@ export interface paths {
         };
         /**
          * Get conversation thread details and metadata
-         * @description Returns thread metadata, title, and all active uploaded assets.
+         * @description Returns thread metadata, title, selected context documents, and active uploaded assets.
          */
         get: operations["get_thread_details_api_v1_chat__thread_id__details_get"];
         put?: never;
@@ -1384,6 +1424,11 @@ export interface components {
              * @description Optional message identifier
              */
             id?: string | null;
+            /**
+             * Attachments
+             * @description Uploaded or selected images/documents attached on this message turn
+             */
+            attachments?: components["schemas"]["TurnAttachmentItem"][];
         };
         /** ChatNode */
         ChatNode: {
@@ -1494,6 +1539,16 @@ export interface components {
              * @description Optional image URLs, presigned URLs, base64 strings, or R2 keys for multimodal vision input
              */
             images?: string[];
+            /**
+             * Document Ids
+             * @description Optional document IDs (e.g. selected from the global registry) to include in RAG context
+             */
+            document_ids?: string[];
+            /**
+             * Attachments
+             * @description Optional metadata describing images/documents attached to this turn for history rendering
+             */
+            attachments?: components["schemas"]["TurnAttachmentItem"][];
             /**
              * Model
              * @description Optional model override (e.g. 'DeepSeek-V4.1-Flash-1017' or 'DeepSeek-V4-Pro-0813')
@@ -3270,6 +3325,11 @@ export interface components {
              */
             file_size: number;
             /**
+             * R2 Key
+             * @description Cloudflare R2 storage key
+             */
+            r2_key?: string | null;
+            /**
              * Presigned Url
              * @description Active presigned download/view URL
              */
@@ -3329,6 +3389,33 @@ export interface components {
             message: string;
         };
         /**
+         * ThreadContextResponse
+         * @description Response reflecting the persisted document context attached to a thread.
+         */
+        ThreadContextResponse: {
+            /**
+             * Thread Id
+             * @description Thread ID
+             */
+            thread_id: string;
+            /**
+             * Selected Document Ids
+             * @description Active document UUIDs attached to this thread
+             */
+            selected_document_ids?: string[];
+        };
+        /**
+         * ThreadContextUpdateRequest
+         * @description Request payload for persisting selected global/registry documents into a thread's context.
+         */
+        ThreadContextUpdateRequest: {
+            /**
+             * Selected Document Ids
+             * @description Ordered list of document UUIDs added to this thread's retrieval context
+             */
+            selected_document_ids?: string[];
+        };
+        /**
          * ThreadDetailsResponse
          * @description Detailed representation of a conversation thread including its uploaded assets.
          */
@@ -3367,6 +3454,11 @@ export interface components {
              * @default false
              */
             is_archived: boolean;
+            /**
+             * Selected Document Ids
+             * @description Document UUIDs explicitly added from the global/user library to this thread
+             */
+            selected_document_ids?: string[];
             /**
              * Assets
              * @description Uploaded images and documents in this thread
@@ -3697,6 +3789,58 @@ export interface components {
             } | null;
             /** Is System */
             is_system?: boolean | null;
+        };
+        /**
+         * TurnAttachmentItem
+         * @description Compact display and resource metadata for an image or document attached to a chat turn.
+         */
+        TurnAttachmentItem: {
+            /**
+             * Kind
+             * @description Attachment kind: 'image' or 'document'
+             * @enum {string}
+             */
+            kind: "image" | "document";
+            /**
+             * Id
+             * @description Unique client or backend resource ID
+             */
+            id: string;
+            /**
+             * File Name
+             * @description Display filename
+             */
+            file_name: string;
+            /**
+             * Mime Type
+             * @description Optional MIME content type
+             */
+            mime_type?: string | null;
+            /**
+             * Url
+             * @description Viewable or downloadable URL
+             */
+            url?: string | null;
+            /**
+             * Document Id
+             * @description Associated Knowledge Document UUID
+             */
+            document_id?: string | null;
+            /**
+             * Asset Id
+             * @description Associated ThreadAsset UUID
+             */
+            asset_id?: string | null;
+            /**
+             * R2 Key
+             * @description Cloudflare R2 storage key for refreshing signed URLs
+             */
+            r2_key?: string | null;
+            /**
+             * Scope
+             * @description Origin scope hint (e.g. 'thread', 'global', 'uploaded')
+             */
+            scope?: string | null;
         };
         /**
          * UserCreate
@@ -4538,6 +4682,90 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ThreadAssetUploadResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_user_assets_api_v1_chat_assets_get: {
+        parameters: {
+            query?: {
+                /** @description Optional filter ('image' or 'document') */
+                asset_type?: string | null;
+                limit?: number;
+                offset?: number;
+                /** @description Fallback user ID for query-based tenant scoping */
+                user_id?: string | null;
+            };
+            header?: {
+                "X-User-ID"?: string | null;
+                "X-User-Email"?: string | null;
+                "X-User-Role"?: string | null;
+                Authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadAssetItem"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_thread_context_api_v1_chat__thread_id__context_put: {
+        parameters: {
+            query?: {
+                /** @description Fallback user ID for query-based tenant scoping */
+                user_id?: string | null;
+            };
+            header?: {
+                "X-User-ID"?: string | null;
+                "X-User-Email"?: string | null;
+                "X-User-Role"?: string | null;
+                Authorization?: string | null;
+            };
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ThreadContextUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadContextResponse"];
                 };
             };
             /** @description Validation Error */

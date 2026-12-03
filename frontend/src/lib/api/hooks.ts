@@ -23,12 +23,14 @@ import {
   fetchThreadAssets,
   fetchThreadDetails,
   fetchThreadHistory,
+  fetchUserAssets,
   reindexDocument,
   retryDocument,
   searchDocuments,
   sendChatMessage,
   setDefaultAgent,
   updateAgent,
+  updateThreadContext,
   uploadDocument,
   uploadThreadAsset,
   type ListAgentsParams,
@@ -43,6 +45,7 @@ import type {
   RAGSearchRequest,
   ReindexDocumentRequest,
   RetryDocumentRequest,
+  ThreadContextUpdateRequest,
   UserCreate,
 } from "./types";
 
@@ -63,6 +66,8 @@ export const queryKeys = {
     ["tenant", userId, "thread", threadId, "details"] as const,
   threadAssets: (userId: string, threadId: string) =>
     ["tenant", userId, "thread", threadId, "assets"] as const,
+  userAssets: (userId: string, assetType: string) =>
+    ["tenant", userId, "assets", assetType] as const,
   knowledgeStats: (userId: string) => ["tenant", userId, "documents", "stats"] as const,
   documents: (userId: string, params: ListDocumentsParams) =>
     [
@@ -274,6 +279,9 @@ export function useDeleteThread() {
       await queryClient.invalidateQueries({
         queryKey: ["tenant", identity.userId, "thread", threadId],
       });
+      await queryClient.invalidateQueries({
+        queryKey: ["tenant", identity.userId, "assets"],
+      });
     },
   });
 }
@@ -288,12 +296,53 @@ export function useThreadDetails(threadId: string) {
   });
 }
 
+export function useUpdateThreadContext(threadId: string) {
+  const { identity } = useMockAuth();
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    retry: false,
+    mutationFn: (payload: ThreadContextUpdateRequest) =>
+      updateThreadContext(identity, threadId, payload),
+    onSuccess: async (updated) => {
+      queryClient.setQueryData(
+        queryKeys.threadDetails(identity.userId, threadId),
+        (prev: Awaited<ReturnType<typeof fetchThreadDetails>> | undefined) =>
+          prev
+            ? {
+                ...prev,
+                selected_document_ids: updated.selected_document_ids,
+              }
+            : prev,
+      );
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.threadDetails(identity.userId, threadId),
+      });
+    },
+  });
+}
+
 export function useThreadAssets(threadId: string) {
   const { identity, isReady } = useMockAuth();
   return useQuery({
     queryKey: queryKeys.threadAssets(identity.userId, threadId),
     queryFn: () => fetchThreadAssets(identity, threadId),
     enabled: isReady && Boolean(threadId),
+    retry: false,
+  });
+}
+
+export function useUserAssets(params: { assetType?: string; limit?: number; enabled?: boolean } = {}) {
+  const { identity, isReady } = useMockAuth();
+  const assetTypeKey = params.assetType ?? "all";
+  return useQuery({
+    queryKey: queryKeys.userAssets(identity.userId, assetTypeKey),
+    queryFn: () =>
+      fetchUserAssets(identity, {
+        assetType: params.assetType,
+        limit: params.limit ?? 100,
+      }),
+    enabled: isReady && (params.enabled ?? true),
     retry: false,
   });
 }
@@ -308,6 +357,9 @@ export function useUploadThreadAsset(threadId: string) {
     onSuccess: async () => {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.threadAssets(identity.userId, threadId),
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["tenant", identity.userId, "assets"],
       });
     },
   });

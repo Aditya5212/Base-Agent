@@ -59,10 +59,25 @@ async def invoke_agent(llm: Any, messages: list[Any], cfg: AgentConfig, user_id:
     enabled = [t.tool_id for t in cfg.tools if t.enabled]
     configurable = runnable_config.get("configurable", {}) if isinstance(runnable_config, dict) else getattr(runnable_config, "configurable", {})
     thread_id = configurable.get("thread_id") if isinstance(configurable, dict) else None
+    selected_document_ids = (
+        [str(item).strip() for item in (configurable.get("selected_document_ids") or []) if str(item).strip()]
+        if isinstance(configurable, dict)
+        else []
+    )
     if enabled or cfg.structured_output.enabled:
         async with AsyncSessionLocal() as db:
             if enabled:
-                tools = await ToolRegistry.resolve_tools(user_id, enabled, db=db, thread_id=thread_id)
+                if thread_id and not selected_document_ids:
+                    from app.services.thread_service import get_thread_selected_document_ids
+
+                    selected_document_ids = await get_thread_selected_document_ids(thread_id, db=db)
+                tools = await ToolRegistry.resolve_tools(
+                    user_id,
+                    enabled,
+                    db=db,
+                    thread_id=thread_id,
+                    selected_document_ids=selected_document_ids or None,
+                )
             if cfg.structured_output.enabled:
                 schema_id = cfg.structured_output.schema_id
                 if not schema_id:
