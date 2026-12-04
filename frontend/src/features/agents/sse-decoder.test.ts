@@ -131,4 +131,38 @@ describe("sse-decoder", () => {
       code: "incomplete_stream",
     });
   });
+
+  it("dispatches live `tool_call_start` and `tool_call_end` frames before tokens", async () => {
+    const stream = createChunkedStream([
+      'event: tool_call_start\ndata: {"type":"tool_call_start","call_id":"tc-1","name":"hybrid_document_search","args":{"query":"linear algebra"}}\n\n',
+      'event: tool_call_end\ndata: {"type":"tool_call_end","call_id":"tc-1","name":"hybrid_document_search","status":"completed","preview":"Found 5 chunks"}\n\n',
+      'event: token\ndata: {"type":"token","delta":"Summary ready."}\n\n',
+      'event: end\ndata: {"type":"end","thread_id":"t-tools","user_id":"ui-demo","response":"Summary ready.","model":"deepseek-flash","history_length":2}\n\n',
+    ]);
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      }),
+    );
+
+    const events: string[] = [];
+    const result = await streamChatMessage(
+      TEST_IDENTITY,
+      { thread_id: "t-tools", user_id: "ui-demo", message: "explore", use_rag: true },
+      {
+        onToolCallStart: (evt) => events.push(`start:${evt.name}`),
+        onToolCallEnd: (evt) => events.push(`end:${evt.name}:${evt.status}`),
+        onToken: (evt) => events.push(`token:${evt.delta}`),
+      },
+    );
+
+    expect(events).toEqual([
+      "start:hybrid_document_search",
+      "end:hybrid_document_search:completed",
+      "token:Summary ready.",
+    ]);
+    expect(result.response).toBe("Summary ready.");
+  });
 });

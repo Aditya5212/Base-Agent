@@ -46,10 +46,15 @@ function renderPlayground(agentId = "agent-1", threadId = "thread-1") {
 
 describe("PlaygroundView", () => {
   it("hydrates history on load and supports streaming SSE responses with reasoning", async () => {
-    const messages = [
+    const messages: Array<{
+      role: string;
+      content: string;
+      tool_calls?: Array<{ id: string; name: string; args: Record<string, unknown>; status: string }>;
+    }> = [
       { role: "human", content: "Earlier prompt" },
       { role: "ai", content: "Earlier persisted answer" },
     ];
+    let finishStream!: () => void;
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
@@ -86,22 +91,45 @@ describe("PlaygroundView", () => {
       if (url.endsWith("/chat/stream") && init?.method === "POST") {
         const body = JSON.parse(String(init.body)) as { message: string };
         messages.push({ role: "human", content: body.message });
-        messages.push({ role: "ai", content: "Support desk: Hello!" });
+        messages.push({
+          role: "ai",
+          content: "Support desk: Hello!",
+          tool_calls: [
+            {
+              id: "tc-hello",
+              name: "hybrid_document_search",
+              args: { query: "support policy" },
+              status: "completed",
+            },
+          ],
+        });
 
         const encoder = new TextEncoder();
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(
               encoder.encode(
-                'event: reasoning\ndata: {"type":"reasoning","delta":"Checking policy"}\n\n',
+                'event: tool_call_start\ndata: {"type":"tool_call_start","call_id":"tc-hello","name":"hybrid_document_search","args":{"query":"support policy"}}\n\n',
               ),
             );
             controller.enqueue(
               encoder.encode(
-                'event: end\ndata: {"type":"end","thread_id":"thread-1","user_id":"ui-demo","response":"Support desk: Hello!","model":"deepseek-flash","history_length":4}\n\n',
+                'event: tool_call_end\ndata: {"type":"tool_call_end","call_id":"tc-hello","name":"hybrid_document_search","status":"completed","preview":"RAW_CHUNK_SHOULD_NOT_SHOW"}\n\n',
               ),
             );
-            controller.close();
+            controller.enqueue(
+              encoder.encode(
+                'event: reasoning\ndata: {"type":"reasoning","delta":"Checking policy"}\n\n',
+              ),
+            );
+            finishStream = () => {
+              controller.enqueue(
+                encoder.encode(
+                  'event: end\ndata: {"type":"end","thread_id":"thread-1","user_id":"ui-demo","response":"Support desk: Hello!","model":"deepseek-flash","history_length":4}\n\n',
+                ),
+              );
+              controller.close();
+            };
           },
         });
         return new Response(stream, {
@@ -121,9 +149,15 @@ describe("PlaygroundView", () => {
     await user.type(input, "Say hello");
     await user.click(screen.getByRole("button", { name: "Send" }));
 
+    expect((await screen.findAllByText("Reasoning...")).length).toBeGreaterThan(0);
+    finishStream();
+
     expect(await screen.findByText("Support desk: Hello!")).toBeInTheDocument();
     expect(screen.getAllByText("Say hello")).toHaveLength(1);
     expect(screen.getAllByText("Support desk: Hello!")).toHaveLength(1);
+    expect(screen.getByText("hybrid_document_search")).toBeInTheDocument();
+    expect(screen.getByText(/support policy/)).toBeInTheDocument();
+    expect(screen.queryByText(/RAW_CHUNK_SHOULD_NOT_SHOW/)).not.toBeInTheDocument();
   });
 
   it("renders Markdown tables, KaTeX math equations, and opens inline Configure Agent side panel", async () => {

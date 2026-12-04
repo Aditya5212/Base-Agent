@@ -24,6 +24,7 @@ Model Specifications:
 import logging
 from typing import Any
 
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
 
 from app.core.config import settings
@@ -64,6 +65,35 @@ def resolve_model_name(name_or_alias: str | None) -> str:
     return _MODEL_ALIASES.get(normalized, name_or_alias)
 
 
+class DeepSeekChatOpenAI(ChatOpenAI):
+    """ChatOpenAI subclass that preserves DeepSeek `reasoning_content` deltas during streaming."""
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict,
+        default_chunk_class: type,
+        base_generation_info: dict | None,
+    ) -> ChatGenerationChunk | None:
+        generation_chunk = super()._convert_chunk_to_generation_chunk(
+            chunk,
+            default_chunk_class,
+            base_generation_info,
+        )
+        if generation_chunk is None:
+            return None
+
+        choices = chunk.get("choices") or chunk.get("chunk", {}).get("choices") or []
+        if choices:
+            delta = choices[0].get("delta") or {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                existing = generation_chunk.message.additional_kwargs.get("reasoning_content")
+                generation_chunk.message.additional_kwargs["reasoning_content"] = (
+                    f"{existing}{reasoning}" if isinstance(existing, str) else reasoning
+                )
+        return generation_chunk
+
+
 def get_llm(
     model_name: str | None = None,
     temperature: float | None = None,
@@ -72,6 +102,7 @@ def get_llm(
     api_key: str | None = None,
     extra_body: dict[str, Any] | None = None,
     max_retries: int | None = None,
+    streaming: bool = True,
 ) -> ChatOpenAI | None:
     """Returns a configured ChatOpenAI client pointing to DeepSeek.
 
@@ -109,6 +140,7 @@ def get_llm(
         "api_key": resolved_api_key,
         "base_url": resolved_base_url,
         "temperature": resolved_temp,
+        "streaming": streaming,
     }
 
     if max_tokens is not None:
@@ -119,12 +151,12 @@ def get_llm(
     if max_retries is not None:
         client_kwargs["max_retries"] = max_retries
 
-
     logger.debug(
-        "Initializing DeepSeek ChatOpenAI [model=%s, base_url=%s, temperature=%s]",
+        "Initializing DeepSeek ChatOpenAI [model=%s, base_url=%s, temperature=%s, streaming=%s]",
         canonical_model,
         resolved_base_url,
         resolved_temp,
+        streaming,
     )
 
-    return ChatOpenAI(**client_kwargs)
+    return DeepSeekChatOpenAI(**client_kwargs)

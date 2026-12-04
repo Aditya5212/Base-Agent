@@ -279,3 +279,193 @@ async def test_turn_attachment_security_guards():
         )
 
 
+def test_deepseek_llm_preserves_reasoning_content_and_enables_streaming():
+    """get_llm enables streaming=True and DeepSeekChatOpenAI preserves delta.reasoning_content."""
+    from langchain_core.messages import AIMessageChunk
+    from app.core.llm import DeepSeekChatOpenAI, get_llm
+
+    llm = get_llm(api_key="sk-test-streaming")
+    assert isinstance(llm, DeepSeekChatOpenAI)
+    assert llm.streaming is True
+
+    chunk = llm._convert_chunk_to_generation_chunk(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "reasoning_content": "Inspecting PDF ",
+                        "content": None,
+                    },
+                }
+            ]
+        },
+        AIMessageChunk,
+        None,
+    )
+    assert chunk is not None
+    assert chunk.message.additional_kwargs.get("reasoning_content") == "Inspecting PDF "
+
+
+@pytest.mark.asyncio
+async def test_stream_agent_events_streams_tokens_reasoning_and_tool_calls():
+    """Tool-enabled turns stream reasoning, live tool_call_start/end, token deltas, and final end event."""
+    from contextlib import asynccontextmanager
+    from typing import AsyncIterator
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk, ChatResult
+    from langchain_core.tools import tool
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from app.schemas.agent import AgentConfig, ToolSpec
+    from app.services.agent import stream_agent_events
+
+    class StreamingToolFakeLLM(BaseChatModel):
+        step: int = 0
+
+        @property
+        def _llm_type(self) -> str:
+            return "fake-streaming-tool"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            return ChatResult(generations=[])
+
+        async def _astream(
+            self,
+            messages,
+            stop=None,
+            run_manager=None,
+            **kwargs,
+        ) -> AsyncIterator[ChatGenerationChunk]:
+            self.step += 1
+            if self.step == 1:
+                c = AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {
+                            "name": "fake_search",
+                            "args": '{"query": "sprint"}',
+                            "id": "call_fake_1",
+                            "index": 0,
+                        }
+                    ],
+                    additional_kwargs={"reasoning_content": "Searching doc..."},
+                )
+                yield ChatGenerationChunk(message=c)
+                if run_manager:
+                    await run_manager.on_llm_new_token("", chunk=c)
+            else:
+                for piece in ("Sprint ", "Plan!"):
+                    c = AIMessageChunk(content=piece)
+                    yield ChatGenerationChunk(message=c)
+                    if run_manager:
+                        await run_manager.on_llm_new_token(piece, chunk=c)
+
+    @tool
+    async def fake_search(query: str) -> str:
+        """Fake search tool."""
+        return f"Found result for {query}"
+
+    @asynccontextmanager
+    async def dummy_db_ctx():
+        from types import SimpleNamespace
+
+        yield SimpleNamespace(get=AsyncMock(return_value=None))
+
+    cfg = AgentConfig(tools=[ToolSpec(tool_id="fake_search", enabled=True)])
+
+    with (
+        patch("app.services.agent.get_llm", return_value=StreamingToolFakeLLM()),
+        patch("app.services.agent.get_thread_assets_with_signed_urls", AsyncMock(return_value=[])),
+        patch("app.services.agent.get_thread_selected_document_ids", AsyncMock(return_value=[])),
+        patch("app.services.agent.get_user_knowledge_base_context", AsyncMock(return_value="")),
+        patch("app.services.agent_execution.AsyncSessionLocal", dummy_db_ctx),
+        patch(
+            "app.services.tool_registry.ToolRegistry.resolve_tools",
+            AsyncMock(return_value=[fake_search]),
+        ),
+    ):
+        events = [
+            ev
+            async for ev in stream_agent_events(
+                message="Explore this doc",
+                thread_id="stream-tool-thread-1",
+                user_id="alice",
+                agent_config=cfg,
+                checkpointer=InMemorySaver(),
+            )
+        ]
+
+    kinds = [ev.event for ev in events]
+    assert "reasoning" in kinds
+    assert "tool_call_start" in kinds
+    assert "tool_call_end" in kinds
+    assert kinds.count("token") == 2
+    assert kinds[-1] == "end"
+
+    start_ev = next(ev for ev in events if ev.event == "tool_call_start")
+    assert start_ev.data["name"] == "fake_search"
+    assert start_ev.data["args"] == {"query": "sprint"}
+
+    end_tool_ev = next(ev for ev in events if ev.event == "tool_call_end")
+    assert end_tool_ev.data["status"] == "completed"
+    assert "Found result for sprint" in (end_tool_ev.data["preview"] or "")
+
+    tokens = "".join(ev.data["delta"] for ev in events if ev.event == "token")
+    assert tokens == "Sprint Plan!"
+    assert events[-1].data["response"] == "Sprint Plan!"
+
+
+@pytest.mark.asyncio
+async def test_hydrate_history_consolidates_tool_calls_without_raw_tool_dumps():
+    """Persisted history folds AI tool_calls + ToolMessages into one AI message with compact tool metadata."""
+    from langchain_core.messages import AIMessage, ToolMessage
+    from app.api.v1.endpoints.chat import _hydrate_history_messages
+
+    raw_msgs = [
+        HumanMessage(content="check day 15"),
+        AIMessage(
+            content="Pulling Day 15...",
+            tool_calls=[
+                {
+                    "id": "call_1",
+                    "name": "hybrid_document_search",
+                    "args": {"query": "day 15 sprint"},
+                },
+                {
+                    "id": "call_2",
+                    "name": "read_document_chunks",
+                    "args": {"start_chunk": 10, "limit": 5},
+                },
+            ],
+        ),
+        ToolMessage(content="GIANT_RAW_RAG_TEXT_DO_NOT_SHOW", tool_call_id="call_1"),
+        ToolMessage(content="timeout error", tool_call_id="call_2", status="error"),
+        AIMessage(
+            content="Day 15 covers the checkpoint.",
+            additional_kwargs={"reasoning_content": "Verified day 15."},
+        ),
+    ]
+
+    hydrated = await _hydrate_history_messages(raw_msgs)
+    assert len(hydrated) == 2
+    assert hydrated[0].role == "human"
+    assert hydrated[1].role == "ai"
+    assert hydrated[1].content == "Pulling Day 15...\n\nDay 15 covers the checkpoint."
+    assert hydrated[1].reasoning == "Verified day 15."
+    assert len(hydrated[1].tool_calls) == 2
+    assert hydrated[1].tool_calls[0].name == "hybrid_document_search"
+    assert hydrated[1].tool_calls[0].args == {"query": "day 15 sprint"}
+    assert hydrated[1].tool_calls[0].status == "completed"
+    assert hydrated[1].tool_calls[1].name == "read_document_chunks"
+    assert hydrated[1].tool_calls[1].status == "error"
+    assert all(m.role != "tool" for m in hydrated)
+
+
+
+

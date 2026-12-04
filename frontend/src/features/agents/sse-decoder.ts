@@ -28,6 +28,23 @@ export interface SseReasoningEvent {
   node?: string;
 }
 
+export interface SseToolCallStartEvent {
+  type: "tool_call_start";
+  call_id?: string | null;
+  name: string;
+  args: Record<string, unknown>;
+  node?: string;
+}
+
+export interface SseToolCallEndEvent {
+  type: "tool_call_end";
+  call_id?: string | null;
+  name: string;
+  status: "completed" | "error" | string;
+  preview?: string | null;
+  node?: string;
+}
+
 export interface SseEndEvent {
   type: "end";
   thread_id: string;
@@ -47,12 +64,16 @@ export interface SseErrorEvent {
 export type ParsedSseEvent =
   | SseTokenEvent
   | SseReasoningEvent
+  | SseToolCallStartEvent
+  | SseToolCallEndEvent
   | SseEndEvent
   | SseErrorEvent;
 
 export interface StreamChatHandlers {
   onToken?: (event: SseTokenEvent) => void;
   onReasoning?: (event: SseReasoningEvent) => void;
+  onToolCallStart?: (event: SseToolCallStartEvent) => void;
+  onToolCallEnd?: (event: SseToolCallEndEvent) => void;
   onEnd?: (event: SseEndEvent) => void;
 }
 
@@ -155,6 +176,30 @@ export function parseSseEventFrame(frame: string): ParsedSseEvent | null {
     };
   }
 
+  if (eventType === "tool_call_start") {
+    return {
+      type: "tool_call_start",
+      call_id: typeof parsed.call_id === "string" ? parsed.call_id : null,
+      name: typeof parsed.name === "string" ? parsed.name : "tool",
+      args:
+        parsed.args && typeof parsed.args === "object" && !Array.isArray(parsed.args)
+          ? (parsed.args as Record<string, unknown>)
+          : {},
+      node: typeof parsed.node === "string" ? parsed.node : undefined,
+    };
+  }
+
+  if (eventType === "tool_call_end") {
+    return {
+      type: "tool_call_end",
+      call_id: typeof parsed.call_id === "string" ? parsed.call_id : null,
+      name: typeof parsed.name === "string" ? parsed.name : "tool",
+      status: typeof parsed.status === "string" ? parsed.status : "completed",
+      preview: typeof parsed.preview === "string" ? parsed.preview : null,
+      node: typeof parsed.node === "string" ? parsed.node : undefined,
+    };
+  }
+
   if (eventType === "end") {
     return {
       type: "end",
@@ -243,6 +288,10 @@ export async function streamChatMessage(
       for (const evt of events) {
         if (evt.type === "reasoning") {
           handlers.onReasoning?.(evt);
+        } else if (evt.type === "tool_call_start") {
+          handlers.onToolCallStart?.(evt);
+        } else if (evt.type === "tool_call_end") {
+          handlers.onToolCallEnd?.(evt);
         } else if (evt.type === "token") {
           handlers.onToken?.(evt);
         } else if (evt.type === "end") {

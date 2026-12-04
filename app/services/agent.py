@@ -28,7 +28,14 @@ from app.core.rag_config import RAGPreset, get_rag_config
 from app.schemas.agent import AgentConfig
 from app.schemas.chat import StreamEvent
 from app.services.memory import get_checkpointer, validate_chat_thread_id
-from app.services.agent_execution import invoke_agent, validate_runtime_config, check_agent_input
+from app.services.agent_execution import (
+    ALL_RAG_TOOL_IDS,
+    check_agent_input,
+    invoke_agent,
+    reset_stream_event_queue,
+    set_stream_event_queue,
+    validate_runtime_config,
+)
 from app.services.multi_query import multi_query_hybrid_search
 from app.services.r2_storage import r2_storage_service
 from app.services.retrieval_service import query_graph_rag_dual_layer
@@ -168,21 +175,21 @@ async def retrieve_node(state: AgentState, config: RunnableConfig) -> dict[str, 
             logger.warning("Could not fetch thread assets for thread %s: %s", thread_id, exc)
 
     use_rag = configurable.get("use_rag", False)
+    has_rag_tools = any(
+        t.enabled and t.tool_id in ALL_RAG_TOOL_IDS
+        for t in agent_config.tools
+    )
+
     selected_document_ids: list[str] = [
         str(doc_id).strip()
         for doc_id in (configurable.get("selected_document_ids") or [])
         if str(doc_id).strip()
     ]
-    if thread_id and not selected_document_ids:
+    if thread_id and (use_rag or has_rag_tools) and not selected_document_ids:
         try:
             selected_document_ids = await get_thread_selected_document_ids(thread_id)
         except Exception as exc:
             logger.warning("Could not load selected document IDs for thread %s: %s", thread_id, exc)
-
-    has_rag_tools = any(
-        t.enabled and t.tool_id in {"hybrid_document_search", "graph_rag_search", "multi_query_search", "read_document_chunks", "all_rag_tools"}
-        for t in agent_config.tools
-    )
 
     # 2. Fetch user knowledge base document inventory only when RAG or RAG tools are enabled
     kb_context = (
@@ -753,6 +760,59 @@ async def execute_agent(
     return result, resolved_model
 
 
+async def _consume_stream_queue(
+    queue: asyncio.Queue[tuple[str, Any, str] | None],
+    *,
+    thread_id: str,
+    user_id: str,
+    resolved_model: str,
+    agent_id: str | None,
+) -> AsyncGenerator[StreamEvent, None]:
+    """Converts internal producer queue tuples into wire-ready StreamEvent items."""
+    while True:
+        item = await queue.get()
+        if item is None:
+            break
+        kind, val, node = item
+        if kind == "token":
+            yield StreamEvent.token(delta=val, node=node)
+        elif kind == "reasoning":
+            yield StreamEvent.reasoning(delta=val, node=node)
+        elif kind == "tool_call_start":
+            yield StreamEvent.tool_call_start(
+                name=val.get("name", "tool"),
+                args=val.get("args"),
+                call_id=val.get("call_id"),
+                node=node,
+            )
+        elif kind == "tool_call_end":
+            yield StreamEvent.tool_call_end(
+                name=val.get("name", "tool"),
+                status=val.get("status", "completed"),
+                preview=val.get("preview"),
+                call_id=val.get("call_id"),
+                node=node,
+            )
+        elif kind == "final":
+            messages = val.get("messages", []) if val else []
+            sources = val.get("rag_sources") if val else None
+            last_msg = messages[-1] if messages else None
+            response_text = ""
+            if last_msg:
+                response_text = getattr(last_msg, "text", None) or str(last_msg.content)
+            yield StreamEvent.end(
+                thread_id=thread_id,
+                user_id=user_id,
+                response=response_text,
+                model=val.get("resolved_model") or resolved_model,
+                history_length=len(messages),
+                sources=sources,
+                agent_id=agent_id,
+            )
+        elif kind == "error":
+            yield StreamEvent.error(error=val)
+
+
 async def stream_agent_events(
     message: str,
     thread_id: str,
@@ -788,26 +848,76 @@ async def stream_agent_events(
     """
     cfg = _normalize_agent_config(agent_config)
     validate_chat_thread_id(thread_id)
-    # Protected/tool turns buffer their final validated answer. Raw model deltas
-    # could otherwise expose an unfiltered result or intermediate tool reasoning.
-    if (any(t.enabled for t in cfg.tools) or cfg.structured_output.enabled
-            or cfg.guardrails.output_filtering or cfg.identity.response_format == "json"
-            or not cfg.advanced.enable_streaming):
+
+    queue: asyncio.Queue[tuple[str, Any, str] | None] = asyncio.Queue()
+
+    # Protected/structured/non-streaming turns buffer their final validated text
+    # before emission, while still streaming live tool_call_start/end activity.
+    buffer_final_answer = (
+        cfg.structured_output.enabled
+        or bool(cfg.guardrails.output_filtering)
+        or cfg.identity.response_format == "json"
+        or not cfg.advanced.enable_streaming
+    )
+
+    if buffer_final_answer:
+        async def _pump_buffered() -> None:
+            token = set_stream_event_queue(queue)
+            try:
+                result, resolved_model_inner = await execute_agent(
+                    message=message,
+                    thread_id=thread_id,
+                    user_id=user_id,
+                    images=images,
+                    document_ids=document_ids,
+                    attachments=attachments,
+                    model=model,
+                    use_rag=use_rag,
+                    rag_preset=rag_preset,
+                    retrieval_mode=retrieval_mode,
+                    agent_id=agent_id,
+                    agent_config=cfg,
+                    checkpointer=checkpointer,
+                )
+                messages = result.get("messages", [])
+                text = messages[-1].text if messages else ""
+                await queue.put(("token", text, "chat_node"))
+                await queue.put(
+                    (
+                        "final",
+                        {
+                            "messages": messages,
+                            "rag_sources": result.get("rag_sources"),
+                            "resolved_model": resolved_model_inner,
+                        },
+                        "chat_node",
+                    )
+                )
+            except Exception as exc:
+                await queue.put(("error", str(exc), "chat_node"))
+            finally:
+                reset_stream_event_queue(token)
+                await queue.put(None)
+
+        producer_task = asyncio.create_task(_pump_buffered())
         try:
-            result, resolved_model = await execute_agent(
-                message=message, thread_id=thread_id, user_id=user_id, images=images,
-                document_ids=document_ids, attachments=attachments,
-                model=model, use_rag=use_rag, rag_preset=rag_preset,
-                retrieval_mode=retrieval_mode, agent_id=agent_id,
-                agent_config=cfg, checkpointer=checkpointer,
-            )
-            messages = result.get("messages", [])
-            text = messages[-1].text if messages else ""
-            yield StreamEvent.token(text)
-            yield StreamEvent.end(thread_id, user_id, text, resolved_model, len(messages), result.get("rag_sources"), agent_id)
-        except Exception as exc:
-            yield StreamEvent.error(str(exc))
+            async for sse_event in _consume_stream_queue(
+                queue,
+                thread_id=thread_id,
+                user_id=user_id,
+                resolved_model=model or DEFAULT_MODEL,
+                agent_id=agent_id,
+            ):
+                yield sse_event
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except (asyncio.CancelledError, Exception):
+                    pass
         return
+
     if checkpointer is None:
         checkpointer = await get_checkpointer()
 
@@ -849,9 +959,8 @@ async def stream_agent_events(
         "thread_id": thread_id,
     }
 
-    queue: asyncio.Queue[tuple[str, Any, str] | None] = asyncio.Queue()
-
     async def _pump_stream() -> None:
+        token = set_stream_event_queue(queue)
         try:
             stream = await graph.astream_events(input_payload, config=thread_config, version="v3")
             async for msg in stream.messages:
@@ -878,38 +987,20 @@ async def stream_agent_events(
             )
             await queue.put(("error", str(exc), "chat_node"))
         finally:
+            reset_stream_event_queue(token)
             await queue.put(None)
 
     producer_task = asyncio.create_task(_pump_stream())
 
     try:
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            kind, val, node = item
-            if kind == "token":
-                yield StreamEvent.token(delta=val, node=node)
-            elif kind == "reasoning":
-                yield StreamEvent.reasoning(delta=val, node=node)
-            elif kind == "final":
-                messages = val.get("messages", []) if val else []
-                sources = val.get("rag_sources") if val else None
-                last_msg = messages[-1] if messages else None
-                response_text = ""
-                if last_msg:
-                    response_text = getattr(last_msg, "text", None) or str(last_msg.content)
-                yield StreamEvent.end(
-                    thread_id=thread_id,
-                    user_id=user_id,
-                    response=response_text,
-                    model=resolved_model,
-                    history_length=len(messages),
-                    sources=sources,
-                    agent_id=agent_id,
-                )
-            elif kind == "error":
-                yield StreamEvent.error(error=val)
+        async for sse_event in _consume_stream_queue(
+            queue,
+            thread_id=thread_id,
+            user_id=user_id,
+            resolved_model=resolved_model,
+            agent_id=agent_id,
+        ):
+            yield sse_event
     finally:
         if not producer_task.done():
             producer_task.cancel()

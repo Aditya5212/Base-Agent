@@ -86,12 +86,32 @@ class ChatRequest(BaseModel):
         return value
 
 
+class MessageToolCallItem(BaseModel):
+    """Compact summary of a tool invocation shown on an assistant message."""
+
+    id: str = Field(..., description="Tool call identifier")
+    name: str = Field(..., description="Invoked tool name")
+    args: dict[str, Any] = Field(default_factory=dict, description="Tool invocation arguments")
+    status: Literal["completed", "error"] = Field(
+        default="completed",
+        description="Execution status derived from matching tool output message",
+    )
+
+
 class ChatMessage(BaseModel):
     """Representation of an individual message in conversation history."""
 
     role: str = Field(..., description="Role of the sender (human, ai, system)")
     content: str = Field(..., description="Message text content")
     id: str | None = Field(default=None, description="Optional message identifier")
+    reasoning: str | None = Field(
+        default=None,
+        description="Optional reasoning/thinking trace associated with an assistant turn",
+    )
+    tool_calls: list[MessageToolCallItem] = Field(
+        default_factory=list,
+        description="Compact tool invocations executed during this assistant turn",
+    )
     attachments: list[TurnAttachmentItem] = Field(
         default_factory=list,
         description="Uploaded or selected images/documents attached on this message turn",
@@ -205,6 +225,8 @@ class StreamEventType:
 
     TOKEN = "token"
     REASONING = "reasoning"
+    TOOL_CALL_START = "tool_call_start"
+    TOOL_CALL_END = "tool_call_end"
     END = "end"
     ERROR = "error"
 
@@ -212,7 +234,7 @@ class StreamEventType:
 class StreamEvent(BaseModel):
     """Standardized event envelope for Server-Sent Events (SSE) streaming."""
 
-    event: str = Field(..., description="Event type: token, reasoning, end, or error")
+    event: str = Field(..., description="Event type: token, reasoning, tool_call_start, tool_call_end, end, or error")
     data: dict[str, Any] = Field(..., description="Structured payload dictionary")
 
     def to_sse(self) -> str:
@@ -234,6 +256,48 @@ class StreamEvent(BaseModel):
         return cls(
             event=StreamEventType.REASONING,
             data={"type": StreamEventType.REASONING, "delta": delta, "node": node},
+        )
+
+    @classmethod
+    def tool_call_start(
+        cls,
+        name: str,
+        args: dict[str, Any] | None = None,
+        call_id: str | None = None,
+        node: str = "chat_node",
+    ) -> "StreamEvent":
+        """Factory for live tool-call start notifications during agent execution."""
+        return cls(
+            event=StreamEventType.TOOL_CALL_START,
+            data={
+                "type": StreamEventType.TOOL_CALL_START,
+                "call_id": call_id,
+                "name": name,
+                "args": args or {},
+                "node": node,
+            },
+        )
+
+    @classmethod
+    def tool_call_end(
+        cls,
+        name: str,
+        status: str = "completed",
+        preview: str | None = None,
+        call_id: str | None = None,
+        node: str = "chat_node",
+    ) -> "StreamEvent":
+        """Factory for live tool-call completion notifications during agent execution."""
+        return cls(
+            event=StreamEventType.TOOL_CALL_END,
+            data={
+                "type": StreamEventType.TOOL_CALL_END,
+                "call_id": call_id,
+                "name": name,
+                "status": status,
+                "preview": preview,
+                "node": node,
+            },
         )
 
     @classmethod

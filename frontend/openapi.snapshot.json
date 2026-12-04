@@ -582,6 +582,10 @@
             "schema": {
               "anyOf": [
                 {
+                  "enum": [
+                    "image",
+                    "document"
+                  ],
                   "type": "string"
                 },
                 {
@@ -9951,6 +9955,26 @@
             "title": "Id",
             "description": "Optional message identifier"
           },
+          "reasoning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning",
+            "description": "Optional reasoning/thinking trace associated with an assistant turn"
+          },
+          "tool_calls": {
+            "items": {
+              "$ref": "#/components/schemas/MessageToolCallItem"
+            },
+            "type": "array",
+            "title": "Tool Calls",
+            "description": "Compact tool invocations executed during this assistant turn"
+          },
           "attachments": {
             "items": {
               "$ref": "#/components/schemas/TurnAttachmentItem"
@@ -11511,6 +11535,43 @@
         "type": "object",
         "title": "MemoryConfig",
         "description": "Conversation history and checkpoint memory settings."
+      },
+      "MessageToolCallItem": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id",
+            "description": "Tool call identifier"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "Invoked tool name"
+          },
+          "args": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Args",
+            "description": "Tool invocation arguments"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "error"
+            ],
+            "title": "Status",
+            "description": "Execution status derived from matching tool output message",
+            "default": "completed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "MessageToolCallItem",
+        "description": "Compact summary of a tool invocation shown on an assistant message."
       },
       "ModelConfig": {
         "properties": {

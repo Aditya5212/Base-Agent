@@ -16,6 +16,7 @@ from app.schemas.chat import (
     ChatRequest,
     ChatResponse,
     DeleteThreadResponse,
+    MessageToolCallItem,
     StreamEvent,
     ThreadAssetItem,
     ThreadAssetUploadResponse,
@@ -103,6 +104,32 @@ def _extract_turn_attachments(msg: BaseMessage) -> list[TurnAttachmentItem]:
     return items
 
 
+def _extract_reasoning_text(msg: BaseMessage) -> str | None:
+    """Extracts persisted reasoning content when stored in additional_kwargs."""
+    extra = getattr(msg, "additional_kwargs", None) or {}
+    reasoning = extra.get("reasoning_content") or extra.get("reasoning")
+    if isinstance(reasoning, str) and reasoning.strip():
+        return reasoning
+    return None
+
+
+def _extract_message_tool_calls(msg: BaseMessage) -> list[MessageToolCallItem]:
+    """Extracts compact tool invocation names and arguments from an AIMessage."""
+    raw_calls = getattr(msg, "tool_calls", None) or []
+    items: list[MessageToolCallItem] = []
+    for idx, tc in enumerate(raw_calls, 1):
+        if not isinstance(tc, dict):
+            continue
+        name = str(tc.get("name") or "").strip()
+        if not name:
+            continue
+        call_id = str(tc.get("id") or f"call-{idx}")
+        raw_args = tc.get("args")
+        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        items.append(MessageToolCallItem(id=call_id, name=name, args=args, status="completed"))
+    return items
+
+
 def _map_message_to_schema(msg: BaseMessage) -> ChatMessage:
     """Maps a LangChain BaseMessage to ChatMessage response model."""
     role = getattr(msg, "type", "unknown")
@@ -119,6 +146,8 @@ def _map_message_to_schema(msg: BaseMessage) -> ChatMessage:
         role=display_role,
         content=_extract_message_text(msg),
         id=getattr(msg, "id", None),
+        reasoning=_extract_reasoning_text(msg) if display_role == "ai" else None,
+        tool_calls=_extract_message_tool_calls(msg) if display_role == "ai" else [],
         attachments=_extract_turn_attachments(msg),
     )
 
@@ -137,6 +166,74 @@ async def _hydrate_chat_message(msg: BaseMessage) -> ChatMessage:
     return mapped
 
 
+async def _hydrate_history_messages(raw_messages: list[BaseMessage]) -> list[ChatMessage]:
+    """Hydrates persisted messages and folds intermediate tool-call loops into unified AI turns.
+
+    Matches streaming UX: one Assistant message carries its compact `tool_calls` badges and
+    reasoning trace without exposing raw full tool output payloads unless standalone legacy tool
+    messages exist without a parent AI `tool_calls` record.
+    """
+    result: list[ChatMessage] = []
+    pending_ai: ChatMessage | None = None
+    pending_tool_index: dict[str, MessageToolCallItem] = {}
+
+    def _flush_pending_ai() -> None:
+        nonlocal pending_ai, pending_tool_index
+        if pending_ai is not None:
+            result.append(pending_ai)
+            pending_ai = None
+            pending_tool_index = {}
+
+    for raw in raw_messages:
+        hydrated = await _hydrate_chat_message(raw)
+        if hydrated.role == "ai":
+            if pending_ai is None:
+                pending_ai = hydrated
+            else:
+                if hydrated.content.strip():
+                    pending_ai.content = (
+                        f"{pending_ai.content.rstrip()}\n\n{hydrated.content}"
+                        if pending_ai.content.strip()
+                        else hydrated.content
+                    )
+                if hydrated.reasoning:
+                    pending_ai.reasoning = (
+                        f"{pending_ai.reasoning}\n{hydrated.reasoning}"
+                        if pending_ai.reasoning
+                        else hydrated.reasoning
+                    )
+                if hydrated.tool_calls:
+                    pending_ai.tool_calls.extend(hydrated.tool_calls)
+                if hydrated.id:
+                    pending_ai.id = hydrated.id
+
+            pending_tool_index = {tc.id: tc for tc in pending_ai.tool_calls}
+            # Final AI message in a turn has no new tool calls -> flush unified turn
+            if not hydrated.tool_calls:
+                _flush_pending_ai()
+            continue
+
+        if hydrated.role == "tool":
+            call_id = str(getattr(raw, "tool_call_id", "") or "")
+            raw_status = str(getattr(raw, "status", "") or "").lower()
+            if pending_ai is not None and call_id and call_id in pending_tool_index:
+                if raw_status == "error":
+                    pending_tool_index[call_id].status = "error"
+                continue
+            if pending_ai is not None and pending_ai.tool_calls:
+                # Consume positional tool result when checkpoint stored tool_calls without matching ID
+                continue
+            _flush_pending_ai()
+            result.append(hydrated)
+            continue
+
+        _flush_pending_ai()
+        result.append(hydrated)
+
+    _flush_pending_ai()
+    return result
+
+
 def _prepare_turn_agent_config(agent_config: Any, chat_request: ChatRequest) -> Any:
     """Clones *agent_config* and applies per-turn tool selections without silently
     attaching RAG tools when `use_rag` is disabled.
@@ -153,11 +250,6 @@ def _prepare_turn_agent_config(agent_config: Any, chat_request: ChatRequest) -> 
                         t.enabled = True
     elif chat_request.use_rag and not any(t.enabled for t in resolved.tools):
         resolved.tools.append(ToolSpec(tool_id="hybrid_document_search", enabled=True))
-        resolved.tools.append(ToolSpec(tool_id="read_document_chunks", enabled=True))
-    elif chat_request.use_rag:
-        enabled_ids = {t.tool_id for t in resolved.tools if t.enabled}
-        if "read_document_chunks" not in enabled_ids:
-            resolved.tools.append(ToolSpec(tool_id="read_document_chunks", enabled=True))
     return resolved
 
 
@@ -585,7 +677,7 @@ async def get_history(
     )
     try:
         raw_messages = await get_thread_messages(thread_id)
-        chat_messages = [await _hydrate_chat_message(m) for m in raw_messages]
+        chat_messages = await _hydrate_history_messages(raw_messages)
 
         return ThreadHistoryResponse(
             thread_id=thread_id,

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar, Token
 import json
+import logging
 import re
 from typing import Any
 
@@ -10,10 +12,44 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.runnables import RunnableConfig
 
 from app.core.database import AsyncSessionLocal
-from app.schemas.agent import AgentConfig
 from app.core.json_validation import validate_payload
+from app.schemas.agent import AgentConfig
 from app.services.schema_service import get_structured_schema_by_id
 from app.services.tool_registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
+
+# ---- Stream Queue & Tool Constants ----
+
+_STREAM_EVENT_QUEUE: ContextVar[asyncio.Queue[tuple[str, Any, str] | None] | None] = ContextVar(
+    "_STREAM_EVENT_QUEUE",
+    default=None,
+)
+_TOOL_PREVIEW_MAX_CHARS = 240
+# Search/retrieval tool IDs that benefit from chunk-level pagination follow-ups.
+RAG_SEARCH_TOOL_IDS: frozenset[str] = frozenset(
+    {"hybrid_document_search", "graph_rag_search", "multi_query_search", "all_rag_tools"}
+)
+ALL_RAG_TOOL_IDS: frozenset[str] = RAG_SEARCH_TOOL_IDS | {"read_document_chunks"}
+
+
+def set_stream_event_queue(queue: asyncio.Queue[tuple[str, Any, str] | None] | None) -> Token:
+    """Attaches a per-turn streaming queue so tool invocations emit live SSE events."""
+    return _STREAM_EVENT_QUEUE.set(queue)
+
+
+def reset_stream_event_queue(token: Token) -> None:
+    """Restores the previous streaming event queue contextvar."""
+    _STREAM_EVENT_QUEUE.reset(token)
+
+
+def _format_tool_preview(output: Any) -> str:
+    """Formats a compact non-sensitive preview of a tool output for SSE status updates."""
+    text = output if isinstance(output, str) else json.dumps(output, default=str, ensure_ascii=False)
+    compact = " ".join(text.split())
+    if len(compact) <= _TOOL_PREVIEW_MAX_CHARS:
+        return compact
+    return compact[: _TOOL_PREVIEW_MAX_CHARS - 3] + "..."
 
 
 def validate_runtime_config(cfg: AgentConfig) -> None:
@@ -67,13 +103,16 @@ async def invoke_agent(llm: Any, messages: list[Any], cfg: AgentConfig, user_id:
     if enabled or cfg.structured_output.enabled:
         async with AsyncSessionLocal() as db:
             if enabled:
-                if thread_id and not selected_document_ids:
+                resolve_names = list(enabled)
+                if any(name in RAG_SEARCH_TOOL_IDS for name in resolve_names) and "read_document_chunks" not in resolve_names:
+                    resolve_names.append("read_document_chunks")
+                if thread_id and not selected_document_ids and hasattr(db, "get"):
                     from app.services.thread_service import get_thread_selected_document_ids
 
                     selected_document_ids = await get_thread_selected_document_ids(thread_id, db=db)
                 tools = await ToolRegistry.resolve_tools(
                     user_id,
-                    enabled,
+                    resolve_names,
                     db=db,
                     thread_id=thread_id,
                     selected_document_ids=selected_document_ids or None,
@@ -115,15 +154,55 @@ async def invoke_agent(llm: Any, messages: list[Any], cfg: AgentConfig, user_id:
                 raise ValueError("Agent tool-call limit exceeded")
             emitted.append(reply)
             pending.append(reply)
+            stream_queue = _STREAM_EVENT_QUEUE.get()
             for call in calls:
                 tool = tool_map.get(call["name"])
                 if tool is None:
                     raise ValueError(f"Model requested an unattached tool '{call['name']}'")
+                if stream_queue is not None:
+                    await stream_queue.put(
+                        (
+                            "tool_call_start",
+                            {
+                                "call_id": call.get("id"),
+                                "name": call["name"],
+                                "args": call.get("args") or {},
+                            },
+                            "chat_node",
+                        )
+                    )
                 try:
                     output = await tool.ainvoke(call["args"], config=runnable_config)
                     message = ToolMessage(content=json.dumps(output, default=str), tool_call_id=call["id"])
+                    if stream_queue is not None:
+                        await stream_queue.put(
+                            (
+                                "tool_call_end",
+                                {
+                                    "call_id": call.get("id"),
+                                    "name": call["name"],
+                                    "status": "completed",
+                                    "preview": _format_tool_preview(output),
+                                },
+                                "chat_node",
+                            )
+                        )
                 except Exception as exc:
+                    logger.warning("Tool '%s' execution failed: %s", call["name"], type(exc).__name__, exc_info=exc)
                     message = ToolMessage(content=json.dumps({"error": str(exc)}), tool_call_id=call["id"], status="error")
+                    if stream_queue is not None:
+                        await stream_queue.put(
+                            (
+                                "tool_call_end",
+                                {
+                                    "call_id": call.get("id"),
+                                    "name": call["name"],
+                                    "status": "error",
+                                    "preview": f"{type(exc).__name__}: tool execution failed",
+                                },
+                                "chat_node",
+                            )
+                        )
                 pending.append(message)
                 emitted.append(message)
         raise ValueError("Agent model-call limit exceeded")

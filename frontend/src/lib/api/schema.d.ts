@@ -1425,6 +1425,16 @@ export interface components {
              */
             id?: string | null;
             /**
+             * Reasoning
+             * @description Optional reasoning/thinking trace associated with an assistant turn
+             */
+            reasoning?: string | null;
+            /**
+             * Tool Calls
+             * @description Compact tool invocations executed during this assistant turn
+             */
+            tool_calls?: components["schemas"]["MessageToolCallItem"][];
+            /**
              * Attachments
              * @description Uploaded or selected images/documents attached on this message turn
              */
@@ -2391,6 +2401,36 @@ export interface components {
              * @default 40
              */
             summarization_threshold: number;
+        };
+        /**
+         * MessageToolCallItem
+         * @description Compact summary of a tool invocation shown on an assistant message.
+         */
+        MessageToolCallItem: {
+            /**
+             * Id
+             * @description Tool call identifier
+             */
+            id: string;
+            /**
+             * Name
+             * @description Invoked tool name
+             */
+            name: string;
+            /**
+             * Args
+             * @description Tool invocation arguments
+             */
+            args?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Status
+             * @description Execution status derived from matching tool output message
+             * @default completed
+             * @enum {string}
+             */
+            status: "completed" | "error";
         };
         /**
          * ModelConfig
@@ -4699,7 +4739,7 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description Optional filter ('image' or 'document') */
-                asset_type?: string | null;
+                asset_type?: ("image" | "document") | null;
                 limit?: number;
                 offset?: number;
                 /** @description Fallback user ID for query-based tenant scoping */

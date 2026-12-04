@@ -11,6 +11,7 @@ export type AgentResponse = components["schemas"]["AgentResponse"];
 export type AgentListResponse = components["schemas"]["AgentListResponse"];
 
 export type TurnAttachmentItem = components["schemas"]["TurnAttachmentItem"];
+export type MessageToolCallItem = components["schemas"]["MessageToolCallItem"];
 export type ChatRequest = components["schemas"]["ChatRequest"];
 export type ChatResponse = components["schemas"]["ChatResponse"];
 export type ChatMessage = components["schemas"]["ChatMessage"];

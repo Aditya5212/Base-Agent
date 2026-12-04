@@ -25,6 +25,7 @@ import {
   Globe,
   History,
   ImagePlus,
+  Loader2,
   MessageSquarePlus,
   Paperclip,
   Plus,
@@ -98,6 +99,13 @@ export interface PlaygroundViewProps {
   threadId: string;
 }
 
+interface ToolCallBadgeItem {
+  id: string;
+  name: string;
+  args?: Record<string, unknown>;
+  status: "running" | "completed" | "error";
+}
+
 interface PendingTurnState {
   userMessage: string;
   assistantText: string;
@@ -105,6 +113,8 @@ interface PendingTurnState {
   modelLabel: string | null;
   baseMessageCount: number;
   attachments?: TurnAttachmentItem[];
+  toolCalls?: ToolCallBadgeItem[];
+  activePhase?: "connecting" | "reasoning" | "tools" | "responding";
   isFinalizing?: boolean;
 }
 
@@ -631,6 +641,7 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
       modelLabel: agentQuery.data?.config?.model?.model_id ?? null,
       baseMessageCount,
       attachments: turnAttachmentsPayload,
+      activePhase: "connecting",
     });
 
     let completedNormally = false;
@@ -641,12 +652,84 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
         {
           onReasoning(evt) {
             setPendingTurn((prev) =>
-              prev ? { ...prev, reasoningText: prev.reasoningText + evt.delta } : prev,
+              prev
+                ? {
+                    ...prev,
+                    reasoningText: prev.reasoningText + evt.delta,
+                    activePhase: "reasoning",
+                  }
+                : prev,
             );
+          },
+          onToolCallStart(evt) {
+            setPendingTurn((prev) => {
+              if (!prev) return prev;
+              const existing = prev.toolCalls ?? [];
+              const callId = evt.call_id || `tool-${existing.length + 1}-${evt.name}`;
+              return {
+                ...prev,
+                activePhase: "tools",
+                assistantText:
+                  prev.assistantText && !prev.assistantText.endsWith("\n")
+                    ? `${prev.assistantText}\n\n`
+                    : prev.assistantText,
+                toolCalls: [
+                  ...existing,
+                  {
+                    id: callId,
+                    name: evt.name,
+                    args: evt.args,
+                    status: "running",
+                  },
+                ],
+              };
+            });
+          },
+          onToolCallEnd(evt) {
+            setPendingTurn((prev) => {
+              if (!prev) return prev;
+              const existing = prev.toolCalls ?? [];
+              let updated = false;
+              const nextCalls = existing.map((item) => {
+                const matchesId = evt.call_id && item.id === evt.call_id;
+                const matchesPending =
+                  !evt.call_id && item.name === evt.name && item.status === "running";
+                if (!updated && (matchesId || matchesPending)) {
+                  updated = true;
+                  return {
+                    ...item,
+                    status: (evt.status === "error" ? "error" : "completed") as
+                      | "completed"
+                      | "error",
+                  };
+                }
+                return item;
+              });
+              if (!updated) {
+                nextCalls.push({
+                  id: evt.call_id || `tool-${existing.length + 1}-${evt.name}`,
+                  name: evt.name,
+                  args: {},
+                  status: evt.status === "error" ? "error" : "completed",
+                });
+              }
+              const stillRunning = nextCalls.some((tc) => tc.status === "running");
+              return {
+                ...prev,
+                activePhase: stillRunning ? "tools" : "connecting",
+                toolCalls: nextCalls,
+              };
+            });
           },
           onToken(evt) {
             setPendingTurn((prev) =>
-              prev ? { ...prev, assistantText: prev.assistantText + evt.delta } : prev,
+              prev
+                ? {
+                    ...prev,
+                    assistantText: prev.assistantText + evt.delta,
+                    activePhase: "responding",
+                  }
+                : prev,
             );
           },
           onEnd(evt) {
@@ -654,7 +737,10 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
               prev
                 ? {
                     ...prev,
-                    assistantText: evt.response || prev.assistantText,
+                    assistantText:
+                      (prev.toolCalls?.length ?? 0) > 0 && prev.assistantText.trim()
+                        ? prev.assistantText
+                        : evt.response || prev.assistantText,
                     modelLabel: evt.model || prev.modelLabel,
                     isFinalizing: true,
                   }
@@ -951,18 +1037,41 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
                         label={
                           activePendingTurn.isFinalizing
                             ? "Syncing"
-                            : activePendingTurn.assistantText || activePendingTurn.reasoningText
-                              ? "Streaming"
-                              : "Connecting"
+                            : activePendingTurn.toolCalls?.some((tc) => tc.status === "running")
+                              ? "Using tools"
+                              : activePendingTurn.activePhase === "reasoning"
+                                ? "Reasoning..."
+                                : activePendingTurn.assistantText ||
+                                    activePendingTurn.reasoningText ||
+                                    (activePendingTurn.toolCalls?.length ?? 0) > 0
+                                  ? "Streaming"
+                                  : "Connecting"
                         }
                         icon="spinner"
                       />
                     </div>
 
+                    {activePendingTurn.toolCalls && activePendingTurn.toolCalls.length > 0 && (
+                      <ToolCallBadges items={activePendingTurn.toolCalls} />
+                    )}
+
                     {activePendingTurn.reasoningText && (
-                      <details className="rounded border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
-                        <summary className="cursor-pointer font-medium text-slate-700">
-                          Reasoning trace
+                      <details
+                        open={!activePendingTurn.isFinalizing && activePendingTurn.activePhase === "reasoning"}
+                        className="rounded border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600"
+                      >
+                        <summary className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
+                          {!activePendingTurn.isFinalizing && activePendingTurn.activePhase === "reasoning" ? (
+                            <>
+                              <Loader2
+                                className="h-3 w-3 animate-spin text-indigo-600"
+                                aria-hidden="true"
+                              />
+                              <span>Reasoning...</span>
+                            </>
+                          ) : (
+                            <span>Reasoning trace</span>
+                          )}
                         </summary>
                         <pre className="mt-2 whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-600">
                           {activePendingTurn.reasoningText}
@@ -973,7 +1082,19 @@ function PlaygroundSession({ agentId, threadId }: PlaygroundViewProps) {
                     {activePendingTurn.assistantText ? (
                       <MarkdownMessage content={activePendingTurn.assistantText} />
                     ) : (
-                      <p className="text-sm text-slate-500">Waiting for model response...</p>
+                      <p className="inline-flex items-center gap-1.5 text-sm text-slate-500">
+                        <Loader2
+                          className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {activePendingTurn.activePhase === "reasoning"
+                            ? "Reasoning..."
+                            : activePendingTurn.toolCalls?.some((tc) => tc.status === "running")
+                              ? "Running tools..."
+                              : "Waiting for model response..."}
+                        </span>
+                      </p>
                     )}
                   </div>
                 </div>
@@ -1636,6 +1757,30 @@ function TranscriptBubble({
           {isHuman ? "You" : message.role === "system" ? "System" : "Assistant"}
         </p>
 
+        {!isHuman && Array.isArray(message.tool_calls) && message.tool_calls.length > 0 && (
+          <div className="mb-2">
+            <ToolCallBadges
+              items={message.tool_calls.map((tc, tcIdx) => ({
+                id: tc.id || `${tc.name}-${tcIdx}`,
+                name: tc.name,
+                args: tc.args,
+                status: tc.status === "error" ? "error" : "completed",
+              }))}
+            />
+          </div>
+        )}
+
+        {!isHuman && message.reasoning && (
+          <details className="mb-2 rounded border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
+            <summary className="cursor-pointer font-medium text-slate-700">
+              Reasoning trace
+            </summary>
+            <pre className="mt-2 whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-600">
+              {message.reasoning}
+            </pre>
+          </details>
+        )}
+
         {isHuman && Array.isArray(message.attachments) && message.attachments.length > 0 && (
           <div
             aria-label="Turn attachments"
@@ -1764,6 +1909,93 @@ function TranscriptBubble({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+const MAX_TOOL_SUMMARY_CHARS = 90;
+const DEFAULT_READ_CHUNK_LIMIT = 10;
+
+function truncateToolSummary(text: string): string {
+  return text.length > MAX_TOOL_SUMMARY_CHARS
+    ? `${text.slice(0, MAX_TOOL_SUMMARY_CHARS - 3)}...`
+    : text;
+}
+
+/** Formats concise argument context (such as search queries or chunk ranges) for tool badges. */
+function formatToolCallSummary(name: string, args?: Record<string, unknown>): string | null {
+  if (!args || Object.keys(args).length === 0) {
+    return null;
+  }
+  const singleQuery = args.query;
+  if (typeof singleQuery === "string" && singleQuery.trim()) {
+    return truncateToolSummary(`"${singleQuery.trim()}"`);
+  }
+  if (Array.isArray(args.queries) && args.queries.length > 0) {
+    const list = args.queries.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+    if (list.length > 0) {
+      const shown = list.slice(0, 2).map((q) => `"${q.trim()}"`).join(", ");
+      return list.length > 2 ? `${shown} (+${list.length - 2})` : shown;
+    }
+  }
+  if (name === "read_document_chunks") {
+    const start = typeof args.start_chunk === "number" ? args.start_chunk : 0;
+    const limit = typeof args.limit === "number" ? args.limit : DEFAULT_READ_CHUNK_LIMIT;
+    return `chunks ${start}..${start + Math.max(1, limit) - 1}`;
+  }
+  const summary = Object.entries(args)
+    .slice(0, 2)
+    .map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`)
+    .join(", ");
+  return truncateToolSummary(summary);
+}
+
+function ToolCallBadges({ items }: { items: ToolCallBadgeItem[] }) {
+  return (
+    <div aria-label="Tool calls" className="flex flex-wrap gap-1.5">
+      {items.map((tc) => {
+        const querySummary = formatToolCallSummary(tc.name, tc.args);
+        return (
+          <span
+            key={tc.id}
+            className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700 shadow-2xs"
+          >
+            <Wrench
+              className={`h-3.5 w-3.5 shrink-0 ${
+                tc.status === "running"
+                  ? "animate-pulse text-indigo-600"
+                  : tc.status === "error"
+                    ? "text-red-600"
+                    : "text-emerald-600"
+              }`}
+              aria-hidden="true"
+            />
+            <span className="shrink-0 font-mono font-medium text-slate-800">{tc.name}</span>
+            {querySummary && (
+              <span className="max-w-72 truncate text-[11px] text-slate-500" title={querySummary}>
+                · {querySummary}
+              </span>
+            )}
+            <StatusBadge
+              tone={
+                tc.status === "running"
+                  ? "running"
+                  : tc.status === "error"
+                    ? "failed"
+                    : "success"
+              }
+              label={
+                tc.status === "running"
+                  ? "Running"
+                  : tc.status === "error"
+                    ? "Error"
+                    : "Done"
+              }
+              icon={tc.status === "running" ? "spinner" : undefined}
+            />
+          </span>
+        );
+      })}
     </div>
   );
 }
